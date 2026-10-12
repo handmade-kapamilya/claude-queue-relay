@@ -103,6 +103,12 @@ function toTask(role: TaskRole, f: LaneFile, position?: number): LaneTask {
   };
 }
 
+// RETURN-TO: none marks a job no tab is waiting on (a launchd job, a standing check): its result is not
+// owed to anyone, so a missing tab is not a fault.
+export function noTabExpected(t?: LaneTask): boolean {
+  return !!t && t.returnTo?.toLowerCase() === 'none';
+}
+
 export function laneTaskLabel(t: LaneTask): string {
   return t.taskName ?? t.taskId ?? path.basename(t.file);
 }
@@ -206,7 +212,7 @@ function taskStage(task: LaneTask): LaneStage {
 
 export function taskLook(task: LaneTask): Look {
   const [icon, color] = STAGE_LOOK[taskStage(task)];
-  const to = task.returnTo ? ` → «${task.returnTo}»` : '';
+  const to = task.returnTo && !noTabExpected(task) ? ` → «${task.returnTo}»` : '';
   const description = task.role === 'queued' ? `queued #${task.position}${to}` : `${task.status}${to}`;
   return { description, icon, color };
 }

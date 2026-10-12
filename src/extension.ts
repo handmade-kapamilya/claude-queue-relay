@@ -10,9 +10,10 @@ import { readSessionTitle, readTitles } from './titles';
 import * as tabs from './tabs';
 import { SoundKind, claim, cleanupClaims, macNotify, playSound } from './notify';
 import { Age, Board, BoardMessage, LaneRow, ProblemRow, Row, Snapshot } from './board';
-import { Lane, LaneStage, LaneTask, RelayWatcher, fileAgeMs, isConsumed, laneIsResult, laneLook, laneTaskLabel, taskNameIn, wedgedInbox } from './relay';
+import { Lane, LaneStage, LaneTask, RelayWatcher, fileAgeMs, isConsumed, laneIsResult, laneLook, laneTaskLabel, noTabExpected, taskNameIn, wedgedInbox } from './relay';
 import { coworkSessionFor, openCowork } from './cowork';
 import { fuzzyPickKey } from './fuzzy';
+import { findWriter } from './writers';
 import { headline } from './footer';
 import { Usage, currentUsage, resetsIn } from './usage';
 import { BASE_DIR, EVENTS_DIR, hooksInstalled, installHooks } from './hooks';
@@ -58,6 +59,8 @@ const STUCK_MS = 2 * 3_600_000;
 // A consumed result is filed away after this, so the tab that consumed it can finish with the lane's files first.
 const CONSUMED_GRACE_MS = 30_000;
 const DEFER_GIVE_UP_MS = 10 * 60_000;
+// A task no open tab wrote is looked for again this often (a brand-new tab may not be seen yet).
+const HEAL_RETRY_MS = 5 * 60_000;
 
 const expandHome = (p: string) => p.replace(/^~(?=$|\/)/, HOME);
 const short = (id: string) => id.slice(0, 8);
@@ -251,7 +254,20 @@ function stampReturnTo(file: string, title: string, sessionId?: string): string 
   const taskId = /^TASK_ID:\s*(\S+)/m.exec(text)?.[1];
   let next = setField(text, 'RETURN-TO', `«${title}»`, 'TASK_ID');
   if (sessionId) next = setField(next, 'SESSION', sessionId, 'RETURN-TO');
-  if (next !== text) fs.writeFileSync(file, next);
+  if (next === text) return taskId;
+  // Rewrite in place, never create: drain.sh may have moved the file since it was read, and a plain
+  // write would bring a stale copy back into queue/.
+  try {
+    const fd = fs.openSync(file, 'r+');
+    try {
+      fs.ftruncateSync(fd, 0);
+      fs.writeSync(fd, next, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
   return taskId;
 }
 
@@ -263,11 +279,19 @@ function setField(text: string, key: string, value: string, after: string): stri
   return text.replace(new RegExp(`^(${after}:.*)$`, 'm'), `$1\n${line}`);
 }
 
-// The task file a lane's send script just wrote: inbound.md or the newest queue entry.
+// The task file just written into a lane: inbound.md or the newest queue entry. The folder is read
+// directly; the watcher's list can still be a beat behind the write that triggered the hook.
 function newestLaneFile(lane: Lane): string | undefined {
   const relay = path.join(lane.dir, 'relay');
-  const candidates = [path.join(relay, 'inbound.md'), ...lane.queue.map((t) => t.file)];
-  const recent = candidates.filter((f) => fileAgeMs(f) < 15_000).sort((a, b) => fileAgeMs(a) - fileAgeMs(b));
+  const queue = path.join(relay, 'queue');
+  let queued: string[] = [];
+  try {
+    queued = fs.readdirSync(queue).filter((n) => n.endsWith('.md')).map((n) => path.join(queue, n));
+  } catch {
+    // no queue folder yet
+  }
+  const candidates = [path.join(relay, 'inbound.md'), ...queued];
+  const recent = candidates.filter((f) => fileAgeMs(f) < 20_000).sort((a, b) => fileAgeMs(a) - fileAgeMs(b));
   return recent[0];
 }
 
@@ -302,6 +326,9 @@ class TabQueue implements vscode.Disposable {
   private seenTimer?: NodeJS.Timeout;
   private refreshTimer?: NodeJS.Timeout;
   private syncTimer?: NodeJS.Timeout;
+  private healTimer?: NodeJS.Timeout;
+  private healing = false;
+  private readonly healedAt = new Map<string, number>();
   private idleTimer?: NodeJS.Timeout;
   private readonly snoozeTimer: NodeJS.Timeout;
   private titleIndex = new Map<string, { sessionId: string; cwd: string; transcriptPath: string }>();
@@ -352,6 +379,7 @@ class TabQueue implements vscode.Disposable {
     clearTimeout(this.seenTimer);
     clearTimeout(this.refreshTimer);
     clearTimeout(this.syncTimer);
+    clearTimeout(this.healTimer);
     clearInterval(this.idleTimer);
     clearInterval(this.snoozeTimer);
     for (const d of this.disposables) d.dispose();
@@ -380,7 +408,16 @@ class TabQueue implements vscode.Disposable {
   // --- hook events ---------------------------------------------------------
 
   handle(event: HookEvent): void {
-    if (event.agent_id || !this.owns(event.cwd)) return;
+    if (!this.owns(event.cwd)) return;
+    // A subagent's tool calls carry its parent tab's session_id plus an agent_id. They must not drive the
+    // tab's state (a subagent finishing is not the tab finishing), but a task a subagent files into a
+    // lane is that tab's task, so only the lane part of the event is taken.
+    if (event.agent_id) {
+      const touch = this.laneTouched(event);
+      const parent = touch ? this.registry.sessions.get(event.session_id) : undefined;
+      if (touch && parent) void this.laneTouchedBy(parent, touch);
+      return;
+    }
     const transition = this.registry.apply(event);
     const session = transition.session;
     session.dormant = false;
@@ -426,7 +463,8 @@ class TabQueue implements vscode.Disposable {
     const touchesOutbound = /outbound\.md/.test(target);
     const touchesInbound = /inbound\.md|\/queue\//.test(target);
     // Only a shell command that writes into inbound counts as a send; one that merely mentions it still reads.
-    const writesInbound = /(?:>>?|\btee\b|\bcp\b|\bmv\b)[^\n]*inbound\.md/.test(target);
+    // (the lane's queue/ counts too: that is where a task lands while another is in flight).
+    const writesInbound = /(?:>>?|\btee\b|\bcp\b|\bmv\b)[^\n]*(?:inbound\.md|\/queue\/)/.test(target);
     // Results are read as receipts now: `receipts.sh show <id>`, or the outbox/<id>.md copy it prints.
     const readsOutbox = e.tool_name === 'Read' || /\b(?:cat|head|tail|sed|less|grep|awk|bat)\b/.test(target);
     const receipt = /receipts\.sh\s+show\s+([^\s;&|'"]+)/.exec(target)?.[1] ?? (readsOutbox ? /outbox\/([^\s/'"]+)\.md/.exec(target)?.[1] : undefined);
@@ -434,7 +472,7 @@ class TabQueue implements vscode.Disposable {
     if (e.tool_name === 'Read' && touchesOutbound) return { n, action: 'release' };
     if (writes && touchesOutbound && !touchesInbound) return { n, action: 'release' };
     if (writes && touchesInbound) return { n, action: 'assign', file: e.tool_input.file_path };
-    if (e.tool_name === 'Bash' && SEND_SCRIPT.test(target)) return { n, action: 'assign' };
+    if (e.tool_name === 'Bash' && (writesInbound || SEND_SCRIPT.test(target))) return { n, action: 'assign' };
     // A shell command that reads the outbound (cat/grep/head…) collects the result, even when it also
     // mentions inbound.md.
     if (e.tool_name === 'Bash' && touchesOutbound && !writesInbound) return { n, action: 'release' };
@@ -485,13 +523,20 @@ class TabQueue implements vscode.Disposable {
       this.scheduleSync();
       return;
     }
-    if (!session.lanes.includes(n)) session.lanes = [...session.lanes, n].sort();
     const lane = this.lane(n);
     const file = touch.file ?? (lane && newestLaneFile(lane));
+    if (!file) {
+      // A command that only mentioned send.sh or listed the queue is not a send, and a send whose file
+      // isn't in sight yet is found in the transcripts a moment later; either way, claim nothing here.
+      this.log.info(`${short(session.id)} touched lane ${n} but no new task file is there`);
+      this.scheduleHeal(2000);
+      return;
+    }
+    if (!session.lanes.includes(n)) session.lanes = [...session.lanes, n].sort();
     await this.learnTitle(session);
     const title = this.plainTitle(session);
-    this.log.info(`${short(session.id)} sent "${(file && taskNameIn(file)) ?? '?'}" to lane ${n}`);
-    if (file && title) this.recordSender(file, title, session, n);
+    this.log.info(`${short(session.id)} sent "${taskNameIn(file) ?? '?'}" to lane ${n}`);
+    if (title) this.recordSender(file, title, session, n);
     this.scheduleSync(900);
     this.render();
   }
@@ -515,6 +560,9 @@ class TabQueue implements vscode.Disposable {
     for (const lane of this.relay.lanes) {
       const taskId = lane.outbound.fields.TASK_ID;
       if (taskId && taskId !== 'none' && isConsumed(lane.outbound)) this.autoClear(lane.n, taskId, 'its result was consumed', CONSUMED_GRACE_MS);
+      // A job nobody sat waiting on (RETURN-TO: none, e.g. the weekly coupon pull) writes its own output, so a
+      // clean finish needs no tab to take it. PARTIAL, BLOCKED and the rest still come to Alex.
+      else if (lane.stage === 'complete' && noTabExpected(lane.result)) this.autoClear(lane.n, lane.result!.taskId!, 'no tab was waiting on it', CONSUMED_GRACE_MS);
     }
   }
 
@@ -536,6 +584,54 @@ class TabQueue implements vscode.Disposable {
         this.log.warn(`auto-clear lane ${n} «${label}» failed: ${err}`);
       }
     }, waitMs);
+  }
+
+  private scheduleHeal(ms = 800): void {
+    clearTimeout(this.healTimer);
+    this.healTimer = setTimeout(() => void this.healTies(), ms);
+  }
+
+  // Ties every lane task to the tab that wrote it, by reading the open tabs' transcripts. The hooks that
+  // stamp a sender can only guess from a shell command's text, and they miss a heredoc into queue/, a
+  // subagent's write, a script, a reload in the middle. What a tab wrote is in its transcript, so any task
+  // that doesn't resolve to an open tab is looked up there and stamped. Tasks nobody in this window wrote
+  // (a launchd job's, a closed tab's) are asked about again every HEAL_RETRY_MS, never more.
+  async healTies(): Promise<void> {
+    if (this.healing) return;
+    this.healing = true;
+    try {
+      const wanted: Array<{ lane: Lane; task: LaneTask }> = [];
+      for (const lane of this.relay.lanes) {
+        for (const task of [lane.current, ...lane.queue, lane.result]) {
+          if (!task?.taskId || noTabExpected(task) || this.tabFor(task, lane.n, true)) continue;
+          if (Date.now() - (this.healedAt.get(task.taskId) ?? 0) < HEAL_RETRY_MS) continue;
+          wanted.push({ lane, task });
+        }
+      }
+      if (!wanted.length) return;
+      const candidates = this.sessions().flatMap((s) => (s.transcriptPath ? [{ sessionId: s.id, transcriptPath: s.transcriptPath }] : []));
+      let healed = 0;
+      for (const { lane, task } of wanted) {
+        this.healedAt.set(task.taskId!, Date.now());
+        const writer = await findWriter(task.taskId!, candidates);
+        const session = writer && this.registry.sessions.get(writer.sessionId);
+        if (!session || !this.tabOf(session)) continue;
+        await this.learnTitle(session);
+        const title = this.plainTitle(session);
+        if (!title) continue;
+        this.recordSender(task.file, title, session, lane.n);
+        this.log.info(`tied «${laneTaskLabel(task)}» (lane ${lane.n}) to "${title}": ${short(session.id)} wrote it, found in its transcript`);
+        healed++;
+      }
+      if (healed) {
+        this.scheduleSync(500);
+        this.render();
+      }
+    } catch (err) {
+      this.log.warn(`healing lane ties failed: ${err}`);
+    } finally {
+      this.healing = false;
+    }
   }
 
   private recordSender(file: string, title: string, session: Session, n: number): void {
@@ -1177,6 +1273,7 @@ class TabQueue implements vscode.Disposable {
 
   // Tab titles carry no lane marker (the board's lane circle is enough); one left over from an older version is removed.
   async syncLaneTitles(): Promise<void> {
+    void this.healTies();
     if (this.syncing) return;
     this.syncing = true;
     try {
@@ -1482,7 +1579,7 @@ class TabQueue implements vscode.Disposable {
         if (task.status !== 'RUNNING' && days >= STALE_DAYS) {
           const start: Fix[] = this.startBlocked(lane) ? [] : [{ label: 'Start', run: () => this.play(lane.n, task.file) }];
           out.push({ lane: lane.n, code: 'stale', text: `${name(task)} has been waiting ${days} days`, fixes: [dismiss(task), ...start, attach(task)] });
-        } else if (!this.tabFor(task, lane.n, true)) {
+        } else if (!noTabExpected(task) && !this.tabFor(task, lane.n, true)) {
           out.push({ lane: lane.n, code: 'orphan', text: `${name(task)} has no open tab to come back to`, fixes: [attach(task), dismiss(task)] });
         }
       }
@@ -1495,7 +1592,7 @@ class TabQueue implements vscode.Disposable {
             text: `${name(result)} is BLOCKED: ${this.blockReason(lane)}`,
             fixes: [{ label: 'Open Cowork', run: () => this.openCowork(lane.n) }, { label: 'Receive', run: () => this.receive(lane.n) }, dismiss(result)],
           });
-        } else if (!this.tabFor(result, lane.n, true)) {
+        } else if (!noTabExpected(result) && !this.tabFor(result, lane.n, true)) {
           out.push({
             lane: lane.n,
             code: 'orphan',

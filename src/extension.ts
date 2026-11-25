@@ -17,6 +17,7 @@ import { findWriter } from './writers';
 import { headline } from './footer';
 import { Usage, currentUsage, resetsIn } from './usage';
 import { BASE_DIR, EVENTS_DIR, hooksInstalled, installHooks } from './hooks';
+import { oncePerPress } from './echo';
 
 const HOME = os.homedir();
 const LANE_EMOJI = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣'];
@@ -2194,6 +2195,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const queue = new TabQueue(log);
   const spool = new EventSpool(EVENTS_DIR, (event) => queue.handle(event), log);
   const command = (name: string, fn: (...args: any[]) => unknown) => vscode.commands.registerCommand(`claudeQueueRelay.${name}`, fn);
+  const keypress = (name: string, fn: () => unknown) =>
+    command(name, oncePerPress(fn, (ms) => log.info(`${name}: ignored the echo of one keypress (${ms} ms after the first)`)));
 
   // Claude restarts its CLI processes after a window reload, later than we activate, so keep re-seeding.
   const timers = [
@@ -2227,8 +2230,9 @@ export function activate(context: vscode.ExtensionContext): void {
     command('doctor', () => queue.showDoctor()),
     command('dismissLaneTask', (n: number, file: string) => queue.dismiss(n, file)),
     command('clearLane', (n: number) => queue.clearLane(n)),
-    command('navNext', () => queue.navigate(1)),
-    command('navPrev', () => queue.navigate(-1)),
+    keypress('navNext', () => queue.navigate(1)),
+    keypress('navPrev', () => queue.navigate(-1)),
+    keypress('closeEditor', () => run('workbench.action.closeActiveEditor')),
     command('toggleQuiet', () => queue.toggleQuiet()),
     command('toggleSound', () => queue.toggleSound()),
     command('toggleToast', () => queue.toggleToast()),
@@ -2243,6 +2247,7 @@ export function activate(context: vscode.ExtensionContext): void {
     command('setupRelayLanes', () => void setupRelayLanesInteractively(context, log)),
   );
 
+  void run('setContext', 'claudeQueueRelay.closeGuard', true);
   spool.start();
   enablePinnedRowOnce(context, log);
   regularCloseOnce(context, log);

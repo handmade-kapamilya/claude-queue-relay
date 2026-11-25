@@ -2,7 +2,7 @@
   "name": "claude-queue-relay",
   "displayName": "Claude Queue Relay",
   "description": "A queue for many Claude Code tabs: pings and pins a tab when it finishes or needs you, drag-to-reorder rows with Chrome-style color-coded groups, one board (sidebar or pop-out), optional relay lanes that hand tasks to Claude Cowork with a check-up that fixes stuck or orphaned tasks, peek / sweep / snooze, and Claude usage rings.",
-  "version": "1.2.8",
+  "version": "1.2.9",
   "publisher": "alex-holtzman",
   "license": "MIT",
   "repository": {
@@ -148,6 +148,11 @@
         "command": "claudeQueueRelay.navPrev",
         "title": "Step To Previous Row",
         "category": "Claude Queue Relay"
+      },
+      {
+        "command": "claudeQueueRelay.closeEditor",
+        "title": "Close Editor (once per keypress)",
+        "category": "Claude Queue Relay"
       }
     ],
     "viewsContainers": {
@@ -283,6 +288,12 @@
         "command": "claudeQueueRelay.navPrev",
         "key": "cmd+alt+left",
         "mac": "cmd+alt+left"
+      },
+      {
+        "command": "claudeQueueRelay.closeEditor",
+        "key": "cmd+w",
+        "mac": "cmd+w",
+        "when": "claudeQueueRelay.closeGuard && editorIsOpen"
       }
     ]
   },

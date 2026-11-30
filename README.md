@@ -53,7 +53,8 @@ out into its own window, that answers "what needs me?" at a glance.
   the result said, then NEXT and the buttons that do it. **Clear it** files the whole job in
   `relay/archive/` (inbox copy, result, any queue duplicate and the unconsumed receipt, all
   keyed by TASK_ID) and empties the lane. **Send it again** flips the inbox copy back to READY
-  and kicks Cowork. Nothing needs a hover to be found.
+  and kicks Cowork. Nothing needs a hover to be found. Start and Send it again raise Cowork just
+  long enough to type `run ./relay/drain.sh`, then hand the keyboard straight back to the app you were in.
 - **Lane check-up.** The pulse icon next to ⇄ carries a gold count, and any lane number whose
   lane needs a look breathes a gold outline, when a lane has something that
   won't fix itself: a task whose tab is gone (orphan), one waiting more than 7 days (stale), a

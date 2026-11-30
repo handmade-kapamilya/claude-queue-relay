@@ -12,6 +12,7 @@ import { SoundKind, claim, cleanupClaims, macNotify, playSound } from './notify'
 import { Age, Board, BoardMessage, LaneRow, ProblemRow, Row, Snapshot } from './board';
 import { Lane, LaneStage, LaneTask, RelayWatcher, fileAgeMs, isConsumed, laneIsResult, laneLook, laneTaskLabel, noTabExpected, taskNameIn, wedgedInbox } from './relay';
 import { coworkSessionFor, openCowork } from './cowork';
+import { bringToFront, frontmostApp, waitForFront } from './frontmost';
 import { fuzzyPickKey } from './fuzzy';
 import { findWriter } from './writers';
 import { headline } from './footer';
@@ -205,12 +206,6 @@ function hoursText(ms: number): string {
 }
 
 // Keystrokes land in whatever has focus, so callers activate the tab and focus Claude's input first.
-function frontmostApp(): Promise<string> {
-  return new Promise((resolve) =>
-    execFile('osascript', ['-e', 'tell application "System Events" to get name of first application process whose frontmost is true'], (err, out) => resolve(err ? '' : out.trim())),
-  );
-}
-
 function typeIntoFocused(text: string): Promise<boolean> {
   const script = ['-e', `tell application "System Events" to keystroke ${JSON.stringify(text)}`, '-e', 'delay 0.05', '-e', 'tell application "System Events" to key code 36'];
   return new Promise((resolve) => execFile('osascript', script, (err) => resolve(!err)));
@@ -1476,12 +1471,18 @@ class TabQueue implements vscode.Disposable {
 
   private async kickCowork(n: number): Promise<void> {
     if (!this.coworkFor(n)) return void vscode.window.showWarningMessage(`No Cowork session named HK-RELAY-${n}; open one and run ./relay/drain.sh.`);
+    // Cowork has to be frontmost for a moment to take the keystrokes (the app raises itself on its own
+    // deep link, and System Events types into whatever is frontmost). So take the keyboard, type, and
+    // give it straight back to whatever you were in, instead of leaving you in Claude.
+    const before = await frontmostApp();
+    const opened = Date.now();
     openCowork(n);
-    await new Promise((r) => setTimeout(r, 1500));
-    const front = await frontmostApp();
+    const front = await waitForFront('Claude', opened, 1500, 5000);
     if (front !== 'Claude') return void vscode.window.showWarningMessage(`Cowork didn't come to the front (${front}); tell it to run ./relay/drain.sh.`);
     const typed = await typeIntoFocused('run ./relay/drain.sh');
-    this.log.info(`kicked Cowork lane ${n}: ${typed ? 'typed drain' : 'could not type'}`);
+    await new Promise((r) => setTimeout(r, 250));
+    const returned = before && before !== 'Claude' ? await bringToFront(before) : undefined;
+    this.log.info(`kicked Cowork lane ${n}: ${typed ? 'typed drain' : 'could not type'}; focus ${returned === undefined ? 'was already Claude' : returned ? `handed back to ${before}` : `could not go back to ${before}`}`);
     if (!typed) void vscode.window.showWarningMessage(`Couldn't type into Cowork (Accessibility?). Tell lane ${n} to run ./relay/drain.sh.`);
   }
 

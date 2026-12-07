@@ -46,6 +46,13 @@ export interface LaneRow {
   tasks: TaskRow[];
 }
 
+// A Claude tab Alex closed, newest first; clicking it reopens the conversation.
+export interface ClosedRow {
+  id: string;
+  label: string;
+  ago: string;
+}
+
 export interface ProblemRow {
   lane: number;
   code: string;
@@ -76,6 +83,7 @@ export interface Snapshot {
   toast: boolean;
   usage?: { meters: MeterRow[]; spend?: string; error?: string };
   rows: Row[];
+  closed?: ClosedRow[];
   lanes: LaneRow[];
   problems: ProblemRow[];
   // Optional: nothing currently populates or reads this (extension.ts's snapshot() doesn't set
@@ -106,6 +114,7 @@ export type BoardMessage =
   | { type: 'unsnooze'; id: string }
   | { type: 'goToReturn'; returnTo: string; n: number; taskId?: string }
   | { type: 'closeTab'; id?: string; label: string }
+  | { type: 'reopenClosed'; id: string }
   | { type: 'saveLayout'; layout: LayoutState }
   // Row order, tab groups, and the Parked shelf — the webview's own client-side state
   // (`vscode.setState`), which is per-webview and so would otherwise leave the sidebar and a
@@ -387,6 +396,13 @@ body.panel .footer { background: var(--vscode-editor-background); }
 .parkdrawer.open { max-height: 240px; opacity: 1; overflow: auto; border: 1px solid rgba(183,157,112,.4); border-top: 0; background: var(--vscode-sideBar-background); padding: 2px 0; }
 body.panel .parkdrawer.open { background: var(--vscode-editor-background); }
 .parkempty { padding: 6px 8px; font-size: 11px; font-style: italic; color: var(--vscode-descriptionForeground); }
+/* Recently closed: Chrome's history foldout, at the end of the list, quiet until opened. */
+.closedwrap { margin: 10px 0 4px; }
+.closedhead { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 5px; cursor: pointer; color: var(--vscode-descriptionForeground); }
+.closedhead:hover { background: var(--vscode-list-hoverBackground); }
+.closedtitle { flex: 1; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; }
+.closedrow .label { opacity: .8; }
+.closedrow .icon { color: var(--vscode-descriptionForeground); }
 `;
 
 // Runs inside the webview: no template literals here (this whole script is itself one).
@@ -716,7 +732,8 @@ const KEYS = SVG + '<rect x="2" y="2.5" width="12" height="11" rx="2.5"/><path d
 const POPOUT = SVG + '<path d="M7 3.5H3.5v9h9V9"/><path d="M9.5 3h3.5v3.5M13 3L7.5 8.5"/></svg>';
 const SHORTCUTS = [
   ['\\u2303\\u2318U', 'Go to what needs you next'],
-  ['\\u2303\\u2318J', 'Jump to any tab or lane'],
+  ['\\u2303\\u2318J', 'Jump to any tab or lane; type what a tab was about to find it, open or closed'],
+  ['\\u2318\\u21E7T', 'Reopen the last Claude tab you closed (works after a restart too)'],
   ['\\u2318\\u2325\\u2190/\\u2192', 'Step to the previous/next row in board order, then into Parked'],
   ['\\u2303\\u2318.', 'Peek: what each finished tab said, without opening it'],
   ['\\u2303\\u2318\\u232B', 'Sweep: close the \\uD83E\\uDD19 done tabs (\\u2318\\u21E7T reopens)'],
@@ -779,6 +796,32 @@ function parkedSection(s) {
     box.appendChild(rw);
   });
   wrap.appendChild(box);
+  return wrap;
+}
+// Recently closed: newest first, click one to bring that conversation back (\u2318\u21E7T takes the top one).
+function closedSection(s) {
+  const list = s.closed || [];
+  const wrap = el('div', 'closedwrap');
+  if (!list.length) return wrap;
+  const head = el('div', 'closedhead');
+  head.appendChild(el('span', 'parkchev', state.closedOpen ? '\u25BE' : '\u25B8'));
+  head.appendChild(el('span', 'closedtitle', 'Recently closed'));
+  head.appendChild(el('span', 'parkcount', String(list.length)));
+  head.title = 'Tabs you closed, newest first. Click one to reopen it; \u2318\u21E7T reopens the newest.';
+  head.onclick = function () { state.closedOpen = !state.closedOpen; vscode.setState(state); render(current); };
+  wrap.appendChild(head);
+  if (!state.closedOpen) return wrap;
+  list.forEach(function (c) {
+    const r = el('div', 'row closedrow twoline');
+    const icon = el('span', 'icon', '\u21BA'); r.appendChild(icon);
+    const text = el('div', 'rowtext');
+    text.appendChild(el('span', 'label', c.label));
+    text.appendChild(el('span', 'meta', 'closed ' + c.ago));
+    r.appendChild(text);
+    r.title = 'Reopen \u201C' + c.label + '\u201D';
+    r.onclick = function () { send({ type: 'reopenClosed', id: c.id }); };
+    wrap.appendChild(r);
+  });
   return wrap;
 }
 function footer(s) {
@@ -1178,6 +1221,7 @@ function render(s) {
   dz.ondragleave = function () { dz.classList.remove('dragover'); };
   dz.ondrop = function (e) { e.preventDefault(); dz.classList.remove('dragover'); const k = e.dataTransfer.getData('text/plain'); if (k) dropAtEnd(k); };
   frag.appendChild(dz);
+  frag.appendChild(closedSection(s));
   frag.appendChild(footer(s));
   root.replaceChildren(frag);
   // First surface to render this session hands its restored layout to the host as ground

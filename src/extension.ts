@@ -9,7 +9,7 @@ import { Session, SessionRegistry, Transition } from './sessions';
 import { readSessionTitle, readTitles } from './titles';
 import * as tabs from './tabs';
 import { SoundKind, claim, cleanupClaims, macNotify, playSound } from './notify';
-import { Age, Board, BoardMessage, LaneRow, ProblemRow, Row, Snapshot } from './board';
+import { Age, Board, BoardMessage, ClosedRow, LaneRow, ProblemRow, Row, Snapshot } from './board';
 import { Lane, LaneStage, LaneTask, RelayWatcher, fileAgeMs, isConsumed, laneIsResult, laneLook, laneTaskLabel, noTabExpected, taskNameIn, wedgedInbox } from './relay';
 import { coworkSessionFor, openCowork } from './cowork';
 import { bringToFront, frontmostApp, waitForFront } from './frontmost';
@@ -19,6 +19,7 @@ import { headline } from './footer';
 import { Usage, currentUsage, resetsIn } from './usage';
 import { BASE_DIR, EVENTS_DIR, hooksInstalled, installHooks } from './hooks';
 import { oncePerPress } from './echo';
+import { BurstWatch, CLOSED_SHOWN, ClosedTab, TabMemory, TabRecord, agoText, ledgerSnapshot, makeResumable, missingTabs, setKey, under, whyNot } from './restore';
 
 const HOME = os.homedir();
 const LANE_EMOJI = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣'];
@@ -63,6 +64,9 @@ const CONSUMED_GRACE_MS = 30_000;
 const DEFER_GIVE_UP_MS = 10 * 60_000;
 // A task no open tab wrote is looked for again this often (a brand-new tab may not be seen yet).
 const HEAL_RETRY_MS = 5 * 60_000;
+// The hk-ops tab ledger's CLI: `find --json <his words>` searches every tab he has had, open or closed.
+const HK_TABS = path.join(os.homedir(), '.local', 'bin', 'hk-tabs');
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const expandHome = (p: string) => p.replace(/^~(?=$|\/)/, HOME);
 const short = (id: string) => id.slice(0, 8);
@@ -187,6 +191,10 @@ function liveSessions(): Array<{ sessionId: string; cwd: string }> {
     }
   }
   return live;
+}
+
+function liveIds(): Set<string> {
+  return new Set(liveSessions().map((s) => s.sessionId));
 }
 
 function sessionLabel(s: Session): string {
@@ -333,9 +341,34 @@ class TabQueue implements vscode.Disposable {
   private lastProblems: Problem[] = [];
   private lastFuzzy = new Map<string, string | undefined>();
   private coworkCache = new Map<number, { at: number; id?: string }>();
+  // Chrome-style tab memory (src/restore.ts): what was open, what was closed, per workspace folder.
+  private readonly memory?: TabMemory;
+  // The tabs open before this window last went away, read before anything here overwrites them.
+  private readonly lastTime?: TabRecord[];
+  // Saving what's open waits until the startup restore check is done, so it can't overwrite lastTime.
+  private startupChecked = false;
+  // Tabs offered for restore and not answered yet: kept in the saved set so a reload doesn't lose the offer.
+  private offer: TabRecord[] = [];
+  private burstPending = false;
+  private lastBurst: TabRecord[] = [];
+  private readonly burst = new BurstWatch();
+  private restoring = false;
+  // Closes Alex makes on purpose (⌘W, the row ✕, Sweep) never count toward a crash burst.
+  private onPurposeUntil = 0;
+  private lastOtherCloseAt = 0;
+  private saveTimer?: NodeJS.Timeout;
 
   constructor(private readonly log: Log) {
     this.relay = new RelayWatcher(settings.relayLanes, log);
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (root) {
+      this.memory = new TabMemory(root, path.join(BASE_DIR, 'tab-memory'));
+      try {
+        this.lastTime = this.memory.lastOpen() ?? ledgerSnapshot(root);
+      } catch (err) {
+        log.warn(`could not read the tabs open last time: ${err}`);
+      }
+    }
     this.status.name = 'Claude Queue Relay';
     this.status.command = 'claudeQueueRelay.next';
     this.status.show();
@@ -376,6 +409,7 @@ class TabQueue implements vscode.Disposable {
     clearTimeout(this.refreshTimer);
     clearTimeout(this.syncTimer);
     clearTimeout(this.healTimer);
+    clearTimeout(this.saveTimer);
     clearInterval(this.idleTimer);
     clearInterval(this.snoozeTimer);
     for (const d of this.disposables) d.dispose();
@@ -1054,9 +1088,16 @@ class TabQueue implements vscode.Disposable {
     const closed = (e?.closed ?? []).filter(tabs.isClaudeTab);
     const opened = (e?.opened ?? []).filter(tabs.isClaudeTab);
     if (closed.length || opened.length) this.log.info(`tabs: ${closed.map((t) => `closed "${t.label}"`).concat(opened.map((t) => `opened "${t.label}"`)).join(', ')}`);
+    // Close All / Close Group take files with them; a crashing Claude extension only takes its own tabs.
+    const others: vscode.Tab[] = (e?.closed ?? []).filter((t) => !tabs.isClaudeTab(t));
+    if (others.length) this.markOnPurpose(2000);
+    if (others.some((t) => !t.isPreview && !(t.input instanceof vscode.TabInputTextDiff))) this.lastOtherCloseAt = Date.now();
     for (const tab of closed) this.tabClosed(tab);
     for (const tab of e?.changed ?? []) this.tabRelabeled(tab);
     if (opened.length) void this.adoptDormantTabs();
+    const accidental = closed.length && !this.dancing && !this.restoring && Date.now() > this.onPurposeUntil;
+    if (accidental && this.burst.note(Date.now(), closed.length)) this.burstClosed(this.burst.firstAt);
+    if (closed.length || opened.length || (e?.changed ?? []).some(tabs.isClaudeTab)) this.saveOpenSoon();
     this.render();
     if (this.dancing) return;
     clearTimeout(this.seenTimer);
@@ -1104,17 +1145,36 @@ class TabQueue implements vscode.Disposable {
   // A closed tab leaves the board at once; its session is forgotten and re-adopted if the tab comes back.
   private tabClosed(tab: vscode.Tab): void {
     const survivor = tabs.findByLabel(tab.label);
-    for (const s of this.sessions()) if (s.tab === tab) s.tab = survivor;
+    const bound = new Set(this.sessions().filter((s) => s.tab === tab));
+    for (const s of bound) s.tab = survivor;
     if (survivor || this.dancing) return;
     this.pinnedByUs.delete(tab.label);
     this.pendingPins.delete(tab.label);
     this.deferred.delete(`pin "${tab.label}"`);
     this.deferred.delete(`rename "${tab.label}"`);
+    const forgotten: Session[] = [];
     for (const s of this.sessions()) {
       const ours = s.tabLabel === tab.label || (!!s.title && tabs.labelMatches(tab.label, s.title));
       if (!ours) continue;
+      forgotten.push(s);
       this.registry.sessions.delete(s.id);
       this.log.info(`closed "${tab.label}"; forgot ${short(s.id)}`);
+    }
+    this.rememberClosed(tab, forgotten.find((s) => bound.has(s)) ?? forgotten[0] ?? [...bound][0]);
+  }
+
+  // The closed list for ⌘⇧T and the board: the conversation that tab held, newest first.
+  private rememberClosed(tab: vscode.Tab, s: Session | undefined): void {
+    const at = Date.now();
+    const hit = s ? undefined : [...this.titleIndex.entries()].find(([title]) => tabs.labelMatches(tab.label, title));
+    const rec: ClosedTab | undefined = s
+      ? { id: s.id, title: this.plainTitle(s) ?? tab.label, label: tab.label, cwd: s.cwd, closedAt: at }
+      : hit && { id: hit[1].sessionId, title: hit[0], label: tab.label, cwd: hit[1].cwd, closedAt: at };
+    if (!rec) return this.log.info(`closed "${tab.label}": no conversation id known, so ⌘⇧T can't bring it back`);
+    try {
+      this.memory?.pushClosed(rec);
+    } catch (err) {
+      this.log.warn(`could not remember closed tab "${tab.label}": ${err}`);
     }
   }
 
@@ -1173,6 +1233,8 @@ class TabQueue implements vscode.Disposable {
         return void this.goToReturn(m.returnTo, m.n, m.taskId);
       case 'closeTab':
         return void this.closeRow(m.id, m.label);
+      case 'reopenClosed':
+        return void this.reopenClosedId(m.id);
     }
   }
 
@@ -1184,6 +1246,7 @@ class TabQueue implements vscode.Disposable {
     const session = id ? this.registry.sessions.get(id) : undefined;
     const tab = (session && this.tabOf(session)) ?? tabs.claudeTabs().find((t) => t.label === label);
     if (!tab) return void vscode.window.showWarningMessage(`No open tab named "${label}" in this window — not closing anything, to be safe.`);
+    this.markOnPurpose();
     await tabs.closeTab(tab);
     this.log.info(`closed "${tab.label}" from the board`);
   }
@@ -1342,13 +1405,15 @@ class TabQueue implements vscode.Disposable {
     await first.run();
   }
 
+  // ⌃⌘J: every open tab and lane, the recently closed tabs, and (as he types) every tab the ledger
+  // finds by his own words, open or closed. Picking a closed one reopens it.
   async jump(): Promise<void> {
     type Pick = vscode.QuickPickItem & { run?: () => unknown };
     const entries = this.rows();
     const items: Pick[] = [];
-    const add = (title: string, list: Pick[]) => {
+    const add = (title: string, list: Pick[], into = items) => {
       if (!list.length) return;
-      items.push({ label: title, kind: vscode.QuickPickItemKind.Separator }, ...list);
+      into.push({ label: title, kind: vscode.QuickPickItemKind.Separator }, ...list);
     };
     const pick = (e: Entry): Pick => ({
       label: `${e.lanes.map(keycap).join('')}${e.emoji ? `${e.emoji} ` : ''}${e.label}`,
@@ -1366,8 +1431,60 @@ class TabQueue implements vscode.Disposable {
         run: () => this.openCowork(lane.n),
       })),
     );
-    const chosen = await vscode.window.showQuickPick(items, { placeHolder: 'Jump to a Claude tab or relay lane', matchOnDescription: true });
-    await chosen?.run?.();
+    add(
+      'Recently closed',
+      this.recentlyClosed().map((c) => ({ label: `$(history) ${c.label}`, description: `closed ${c.ago}`, run: () => this.reopenClosedId(c.id) })),
+    );
+    const qp = vscode.window.createQuickPick<Pick>();
+    qp.items = items;
+    qp.placeholder = 'Jump to a tab or lane · or type what the tab was about to find it, open or closed';
+    qp.matchOnDescription = true;
+    qp.matchOnDetail = true;
+    let timer: NodeJS.Timeout | undefined;
+    let asked = 0;
+    qp.onDidChangeValue((value) => {
+      clearTimeout(timer);
+      if (value.trim().length < 3) {
+        asked++;
+        qp.busy = false;
+        qp.items = items;
+        return;
+      }
+      timer = setTimeout(async () => {
+        const mine = ++asked;
+        qp.busy = true;
+        const found = await this.ledgerFind(value);
+        if (mine !== asked) return;
+        qp.busy = false;
+        const open = this.openTest();
+        const extra: Pick[] = [];
+        add(
+          'Found by your words (every tab, open or closed)',
+          found.map((t) => {
+            const isOpen = open({ id: t.sid, title: t.title, cwd: t.cwd });
+            return {
+              label: `${isOpen ? '' : '$(history) '}${t.title || t.sid.slice(0, 8)}`,
+              description: isOpen ? 'open' : `closed · last active ${t.last_active ? agoText(Date.parse(t.last_active)) : 'a while ago'}`,
+              detail: (t.headline || t.last_prompt || '').slice(0, 160) || undefined,
+              alwaysShow: true,
+              run: () => (isOpen ? this.goToSession(t.sid, t.title) : this.reopenClosedTab({ id: t.sid, title: t.title, cwd: t.cwd, closedAt: 0 })),
+            };
+          }),
+          extra,
+        );
+        qp.items = [...extra, ...items];
+      }, 350);
+    });
+    qp.onDidAccept(() => {
+      const chosen = qp.selectedItems[0];
+      qp.hide();
+      void chosen?.run?.();
+    });
+    qp.onDidHide(() => {
+      clearTimeout(timer);
+      qp.dispose();
+    });
+    qp.show();
   }
 
   // Peek: what each finished tab said, newest first, without opening any of them.
@@ -1397,7 +1514,10 @@ class TabQueue implements vscode.Disposable {
     if (!items.length) return;
     const picks = await vscode.window.showQuickPick(items, { canPickMany: true, placeHolder: 'Close these tabs? 🤙 tabs are pre-checked · ⌘⇧T reopens' });
     if (!picks?.length) return;
-    for (const p of picks) await tabs.closeTab(p.tab);
+    for (const p of picks) {
+      this.markOnPurpose();
+      await tabs.closeTab(p.tab);
+    }
     this.log.info(`swept ${picks.length} tab(s): ${picks.map((p) => `"${p.label}"`).join(', ')}`);
     vscode.window.setStatusBarMessage(`Closed ${picks.length} tab${picks.length === 1 ? '' : 's'} · ⌘⇧T reopens`, 4000);
     this.render();
@@ -1857,6 +1977,258 @@ class TabQueue implements vscode.Disposable {
     this.render();
   }
 
+  // --- Chrome habits: restore after a crash, reopen a closed tab --------------
+
+  closeActiveOnPurpose(): Thenable<unknown> {
+    this.markOnPurpose();
+    return run('workbench.action.closeActiveEditor');
+  }
+
+  // Is this conversation open anywhere right now? Its Claude process is running (any window), its
+  // session is bound to a tab here, or a tab here carries its name. Built once per use.
+  // The closed list passes processes=false: a CLI that outlives its tab for a moment must not hide it.
+  private openTest(processes = true): (t: TabRecord) => boolean {
+    const live = processes ? liveIds() : new Set<string>();
+    const plain = (name: string) => name.replace(LANE_PREFIX, '').trim();
+    const labels = tabs.claudeTabs().map((tab) => plain(tab.label));
+    return (t) => {
+      if (live.has(t.id)) return true;
+      const s = this.registry.sessions.get(t.id);
+      if (s?.tab && tabs.locate(s.tab)) return true;
+      return [t.label, t.title].some((name) => !!name && labels.some((l) => l === plain(name) || tabs.labelMatches(l, plain(name))));
+    };
+  }
+
+  // Every Claude tab in this window that can be reopened later: it has a session id.
+  private openRecords(): TabRecord[] {
+    const out: TabRecord[] = [];
+    for (const e of this.rows()) {
+      const s = e.session;
+      if (s) {
+        out.push({ id: s.id, title: this.plainTitle(s) ?? e.label, label: e.tabLabel, cwd: s.cwd });
+        continue;
+      }
+      const hit = [...this.titleIndex.entries()].find(([title]) => !!e.tabLabel && tabs.labelMatches(e.tabLabel, title));
+      if (hit) out.push({ id: hit[1].sessionId, title: hit[0], label: e.tabLabel, cwd: hit[1].cwd });
+    }
+    return out;
+  }
+
+  private saveOpenSoon(ms = 3000): void {
+    clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => this.saveOpenNow(), ms);
+  }
+
+  // Not before the startup check (it would overwrite what was open last time) and not mid-burst
+  // (VS Code may be going down; the set from before the burst is the one to restore).
+  saveOpenNow(): void {
+    if (!this.memory || !this.startupChecked || this.burstPending || this.restoring) return;
+    try {
+      this.memory.saveOpen([...this.openRecords(), ...this.offer]);
+    } catch (err) {
+      this.log.warn(`could not save the open tabs: ${err}`);
+    }
+  }
+
+  private markOnPurpose(ms = 1500): void {
+    this.onPurposeUntil = Math.max(this.onPurposeUntil, Date.now() + ms);
+  }
+
+  // VS Code restores tabs and Claude resumes them for a while after we activate; wait for that to settle.
+  private async settle(): Promise<void> {
+    const start = Date.now();
+    let count = -1;
+    let stableSince = start;
+    while (Date.now() - start < 45_000) {
+      const n = tabs.claudeTabs().length;
+      if (n !== count) [count, stableSince] = [n, Date.now()];
+      if (Date.now() - start >= 12_000 && Date.now() - stableSince >= 6_000) return;
+      await pause(1000);
+    }
+  }
+
+  private restorable(list: TabRecord[]): TabRecord[] {
+    return list.filter((t) => {
+      const why = whyNot(t);
+      if (why) this.log.info(`restore: skipping "${t.title}" ${short(t.id)}: ${why}`);
+      return !why;
+    });
+  }
+
+  // Run once at activation: tabs that were open before the last shutdown or crash and aren't open
+  // now get ONE quiet offer. Nothing reopens without the click.
+  async startupRestore(): Promise<void> {
+    try {
+      await this.settle();
+      this.seed(true);
+      await this.adoptDormantTabs();
+      const missing = this.restorable(missingTabs(this.lastTime ?? [], this.openTest()));
+      this.log.info(`restore check: ${this.lastTime?.length ?? 0} open last time, ${missing.length} missing now`);
+      if (!missing.length) return;
+      if (this.memory?.dismissed() === setKey(missing)) return this.log.info('restore check: you said Not now to this same set; staying quiet');
+      this.offer = missing;
+      void this.offerRestore(missing, `Restore ${missing.length} Claude tab${missing.length === 1 ? '' : 's'} from last time?`);
+    } catch (err) {
+      this.log.warn(`restore check failed: ${err}`);
+    } finally {
+      this.startupChecked = true;
+      this.saveOpenNow();
+    }
+  }
+
+  private async offerRestore(list: TabRecord[], message: string): Promise<void> {
+    const names = list.slice(0, 4).map((t) => t.title).join(', ') + (list.length > 4 ? `, +${list.length - 4} more` : '');
+    const choice = await vscode.window.showInformationMessage(`${message} (${names})`, 'Restore', 'Not now');
+    this.offer = this.offer.filter((t) => !list.some((x) => x.id === t.id));
+    if (choice === 'Restore') return this.restoreTabs(list);
+    try {
+      this.memory?.dismiss(setKey(list));
+    } catch {
+      // only means the same offer may come back once
+    }
+    this.log.info(`restore: Not now (${list.length} tab(s))`);
+    this.saveOpenNow();
+  }
+
+  // Reopen each tab with Claude Code's own command, one at a time, oldest tab order first. A tab that
+  // ran in a worktree gets its conversation copied where this window looks first. Board folders come
+  // back on their own: layout.json keeps a closed tab's place for 3 days, keyed by its session id.
+  async restoreTabs(list: TabRecord[]): Promise<void> {
+    if (this.restoring) return;
+    this.restoring = true;
+    const before = vscode.window.tabGroups.activeTabGroup.activeTab;
+    const done: vscode.Tab[] = [];
+    const back: string[] = [];
+    const skipped: string[] = [];
+    try {
+      await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Restoring Claude tabs' }, async (progress) => {
+        for (const [i, t] of list.entries()) {
+          progress.report({ message: `${i + 1} of ${list.length}: ${t.title}`, increment: 100 / list.length });
+          if (this.openTest()(t)) {
+            back.push(t.id);
+            continue;
+          }
+          const why = whyNot(t);
+          if (why) {
+            skipped.push(`${t.title} (${why})`);
+            continue;
+          }
+          const tab = await this.reopenSession(t);
+          if (!tab) {
+            skipped.push(`${t.title} (Claude did not open it)`);
+            continue;
+          }
+          done.push(tab);
+          back.push(t.id);
+          if (i < list.length - 1) await pause(1200);
+        }
+      });
+    } finally {
+      this.restoring = false;
+    }
+    if (before && tabs.locate(before)) await (tabs.isClaudeTab(before) ? this.focus(before) : tabs.activate(before));
+    else if (done[0]) await this.focus(done[0]);
+    this.memory?.dropClosed(back);
+    this.log.info(`restore: reopened ${done.length} of ${list.length}${skipped.length ? `; skipped ${skipped.join('; ')}` : ''}`);
+    vscode.window.setStatusBarMessage(`Restored ${done.length} of ${list.length} Claude tab${list.length === 1 ? '' : 's'}`, 6000);
+    if (skipped.length) void vscode.window.showWarningMessage(`Could not restore: ${skipped.join('; ')}`);
+    this.saveOpenSoon(1000);
+    this.render();
+  }
+
+  private async reopenSession(t: TabRecord): Promise<vscode.Tab | undefined> {
+    const root = this.memory?.root ?? this.roots()[0];
+    try {
+      if (root && makeResumable(t.id, root)) this.log.info(`restore: copied ${short(t.id)}'s conversation into this window's project folder`);
+      const tab = await tabs.openSession(t.id);
+      if (!tab) return undefined;
+      const s = this.registry.ensure(t.id, t.cwd);
+      Object.assign(s, { tab, tabLabel: tab.label, title: s.title ?? t.title, dormant: true });
+      this.log.info(`reopened ${short(t.id)} "${t.title}" → tab "${tab.label}"`);
+      return tab;
+    } catch (err) {
+      this.log.warn(`reopen failed for ${short(t.id)}: ${err}`);
+      return undefined;
+    }
+  }
+
+  // A crash that leaves this window running (the Claude extension restarting, an update) closes a
+  // burst of tabs at once. Give Claude 15 s to bring them back itself, then offer the rest.
+  private burstClosed(firstAt: number): void {
+    this.burstPending = true;
+    this.log.info('tabs: 3+ closed at once, not by you; checking in 15 s whether they come back');
+    setTimeout(() => {
+      this.burstPending = false;
+      const closed = (this.memory?.closed() ?? []).filter((c) => c.closedAt >= firstAt - 100);
+      this.lastBurst = closed;
+      const missing = this.restorable(missingTabs(closed, this.openTest()));
+      if (!missing.length) return this.saveOpenNow();
+      this.offer = [...this.offer, ...missing.filter((t) => !this.offer.some((o) => o.id === t.id))];
+      this.saveOpenNow();
+      void this.offerRestore(missing, `${missing.length} Claude tab${missing.length === 1 ? '' : 's'} closed at once. Restore ${missing.length === 1 ? 'it' : 'them'}?`);
+    }, 15_000);
+  }
+
+  // The command palette's "Restore Claude Tabs from Last Time": the same offer, on demand, even after Not now.
+  async restoreAgain(dryRun = false): Promise<void> {
+    const pool = [...(this.lastTime ?? []), ...this.lastBurst];
+    const missing = this.restorable(missingTabs(pool, this.openTest()));
+    const names = missing.map((t) => `${t.title} (${short(t.id)})`).join('; ');
+    this.log.info(`restore${dryRun ? ' dry run' : ''}: ${missing.length} would reopen${names ? `: ${names}` : ''}`);
+    if (!missing.length) return void vscode.window.showInformationMessage('Nothing to restore: every Claude tab from last time is open.');
+    if (dryRun) return void vscode.window.showInformationMessage(`Dry run, nothing opened. Would restore ${missing.length}: ${names}`);
+    await this.restoreTabs(missing);
+  }
+
+  // ⌘⇧T: like Chrome, the last thing closed comes back. A Claude tab comes from our own closed list
+  // (it survives a restart); anything else, or nothing of ours left, goes to VS Code's reopen.
+  async reopenClosed(): Promise<void> {
+    const open = this.openTest(false);
+    const last = (this.memory?.closed() ?? []).find((c) => !open(c));
+    if (!last || this.lastOtherCloseAt > last.closedAt) return void run('workbench.action.reopenClosedEditor');
+    await this.reopenClosedTab(last);
+  }
+
+  async reopenClosedId(id: string): Promise<void> {
+    const rec = this.memory?.closed().find((c) => c.id === id);
+    if (rec) await this.reopenClosedTab(rec);
+  }
+
+  private async reopenClosedTab(rec: ClosedTab): Promise<void> {
+    const existing = this.registry.sessions.get(rec.id);
+    const there = existing && this.tabOf(existing);
+    if (there) return this.focus(there);
+    const why = whyNot(rec);
+    if (why) {
+      this.memory?.dropClosed([rec.id]);
+      this.render();
+      return void vscode.window.showWarningMessage(`Can't reopen "${rec.title}": ${why}.`);
+    }
+    const tab = await this.reopenSession(rec);
+    if (!tab) return void vscode.window.showWarningMessage(`Claude did not reopen "${rec.title}". Try Claude Code's session list.`);
+    this.memory?.dropClosed([rec.id]);
+    await this.focus(tab);
+    this.saveOpenSoon(1000);
+    this.render();
+  }
+
+  // Chrome's tab search, by Alex's own words: the hk-ops tab ledger matches what he typed in a tab,
+  // its topic and last recap, not just the title. Tabs from this window's folders only.
+  private ledgerFind(words: string): Promise<Array<{ sid: string; title: string; cwd: string; last_active?: string; headline?: string; last_prompt?: string }>> {
+    const terms = words.trim().split(/\s+/).filter(Boolean);
+    if (!terms.length || !fs.existsSync(HK_TABS)) return Promise.resolve([]);
+    return new Promise((resolve) =>
+      execFile(HK_TABS, ['find', '--json', '--limit', '8', '--', ...terms], { timeout: 5000 }, (err, out) => {
+        try {
+          const tabsFound = err ? [] : (JSON.parse(out).tabs ?? []);
+          resolve(tabsFound.filter((t: { sid?: string; cwd?: string }) => typeof t.sid === 'string' && typeof t.cwd === 'string' && this.roots().some((r) => under(r, t.cwd!))));
+        } catch {
+          resolve([]);
+        }
+      }),
+    );
+  }
+
   // --- the board -----------------------------------------------------------
 
   // Every open Claude tab in tab order, joined to its session when known. Closed tabs are gone.
@@ -1986,9 +2358,20 @@ class TabQueue implements vscode.Disposable {
         error: this.usage.meters.length ? undefined : this.usage.error,
       },
       rows: visible.map(({ e }) => rowOf(e)),
+      closed: this.recentlyClosed(),
       lanes: this.relay.lanes.map((lane) => this.laneRow(lane, problems)),
       problems: problemRows.sort((a, b) => a.lane - b.lane),
     };
+  }
+
+  private recentlyClosed(): ClosedRow[] {
+    if (!this.memory) return [];
+    const open = this.openTest(false);
+    return this.memory
+      .closed()
+      .filter((c) => !open(c))
+      .slice(0, CLOSED_SHOWN)
+      .map((c) => ({ id: c.id, label: c.title, ago: agoText(c.closedAt) }));
   }
 
   render(): void {
@@ -2208,6 +2591,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void queue.syncLaneTitles();
     }, 2 * 60_000),
     setInterval(() => void queue.refreshUsage(), 5 * 60_000),
+    setInterval(() => queue.saveOpenNow(), 60_000),
     ...[20_000, 60_000].map((ms) => setTimeout(() => queue.seed(true), ms)),
   ];
 
@@ -2233,7 +2617,10 @@ export function activate(context: vscode.ExtensionContext): void {
     command('clearLane', (n: number) => queue.clearLane(n)),
     keypress('navNext', () => queue.navigate(1)),
     keypress('navPrev', () => queue.navigate(-1)),
-    keypress('closeEditor', () => run('workbench.action.closeActiveEditor')),
+    keypress('closeEditor', () => queue.closeActiveOnPurpose()),
+    keypress('reopenClosed', () => queue.reopenClosed()),
+    command('restoreTabs', () => queue.restoreAgain()),
+    command('restoreTabsDryRun', () => queue.restoreAgain(true)),
     command('toggleQuiet', () => queue.toggleQuiet()),
     command('toggleSound', () => queue.toggleSound()),
     command('toggleToast', () => queue.toggleToast()),
@@ -2249,6 +2636,7 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   void run('setContext', 'claudeQueueRelay.closeGuard', true);
+  void run('setContext', 'claudeQueueRelay.reopenReady', true);
   spool.start();
   enablePinnedRowOnce(context, log);
   regularCloseOnce(context, log);
@@ -2257,6 +2645,7 @@ export function activate(context: vscode.ExtensionContext): void {
   queue.unpinAll();
   queue.render();
   void queue.refreshUsage();
+  void queue.startupRestore();
   log.info(`activated; roots=${queue.roots().join(', ')}; claude tabs=${tabs.claudeTabs().map((t) => `"${t.label}"`).join(', ') || 'none'}`);
 }
 

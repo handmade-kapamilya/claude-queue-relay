@@ -90,15 +90,28 @@ export async function focusClaudeInput(): Promise<void> {
 // Ask the Claude Code extension to resume it by id, which opens a fresh tab
 // here regardless of where else it's open, then wait for that tab to appear.
 export async function resumeSession(sessionId: string, timeoutMs = 5000): Promise<vscode.Tab | undefined> {
+  return (await openSession(sessionId, timeoutMs)) ?? activeClaudeTab();
+}
+
+// The tab Claude Code opened for this session, or undefined if none appeared in time. A relabelled
+// tab also comes back as a new Tab object, so a new tab must also be one more tab, and Claude puts
+// the one it opens in front.
+export async function openSession(sessionId: string, timeoutMs = 8000): Promise<vscode.Tab | undefined> {
   const before = new Set(claudeTabs());
+  const labels = new Set([...before].map((t) => t.label));
   await run('claude-vscode.editor.open', sessionId);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const fresh = claudeTabs().find((t) => !before.has(t));
-    if (fresh) return fresh;
+    const now = claudeTabs();
+    if (now.length > before.size) {
+      const active = activeClaudeTab();
+      if (active && !before.has(active)) return active;
+      const fresh = now.find((t) => !before.has(t) && !labels.has(t.label));
+      if (fresh) return fresh;
+    }
     await pause(150);
   }
-  return activeClaudeTab();
+  return undefined;
 }
 
 async function whileActive<T>(tab: vscode.Tab, work: () => Promise<T>): Promise<T | undefined> {

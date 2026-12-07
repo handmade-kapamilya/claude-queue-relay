@@ -38,7 +38,24 @@ out into its own window, that answers "what needs me?" at a glance.
   opens its Cowork session.
 - **Usage meters.** A 5-hour line meter plus 7-day and per-model rings (used part solid gold,
   unused part dotted) with reset countdowns, from the same call `/usage` makes; credits on hover.
-- **Closed is gone.** ⌘W a Claude tab and its row leaves the board at once; ⌘⇧T brings it back.
+- **Closed is gone, and comes back like Chrome.** ⌘W a Claude tab and its row leaves the board at
+  once. ⌘⇧T reopens the last Claude tab you closed, even after a restart (the closed list is saved
+  per folder in `~/.claude-queue-relay/tab-memory/`); while Claude Code still remembers the close in
+  this window its own ⌘⇧T handles it, and a closed file goes to VS Code's usual reopen. A **Recently
+  closed** foldout at the end of the list holds the last 20: click one to reopen that conversation.
+- **Restore tabs after a crash or restart.** The board remembers which Claude tabs were open. When
+  VS Code comes back (or the Claude extension restarts and 3+ tabs vanish at once without you
+  closing them) and some of them are missing, one quiet notification asks "Restore N Claude tabs
+  from last time?" with **Restore** / **Not now**. Nothing reopens without the click; "Not now" is
+  remembered for that set. Restored tabs come back one at a time into their board folders (a tab
+  that ran in a worktree gets its conversation copied where this window can resume it). Command
+  palette: "Restore Claude Tabs from Last Time" re-offers on demand; the "(dry run)" one only lists
+  what it would open. The very first restart after installing reads the hk-ops tab ledger
+  (`~/.config/hk-ops/tab-ledger/open-history.jsonl`) when there is no saved set yet.
+- **Find any tab by what it was about.** `⌃⌘J` also lists the recently closed tabs, and once you
+  type three letters it asks the hk-ops tab ledger (`hk-tabs find`) for every tab, open or closed,
+  that matches your words (what you typed in it, its topic, its last recap), not just its title.
+  Picking a closed one reopens it.
   Hover a row and a gold ✕ appears at its right edge (it lingers at half strength for a second
   after you leave); clicking it closes that tab too.
 - **Focus-safe.** Pins and renames switch tabs for a moment, so they wait until you stop typing

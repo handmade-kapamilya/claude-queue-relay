@@ -2,7 +2,7 @@
   "name": "claude-queue-relay",
   "displayName": "Claude Queue Relay",
   "description": "A queue for many Claude Code tabs: pings and pins a tab when it finishes or needs you, drag-to-reorder rows with Chrome-style color-coded groups, one board (sidebar or pop-out), optional relay lanes that hand tasks to Claude Cowork with a check-up that fixes stuck or orphaned tasks, peek / sweep / snooze, and Claude usage rings.",
-  "version": "1.2.10",
+  "version": "1.3.0",
   "publisher": "alex-holtzman",
   "license": "MIT",
   "repository": {
@@ -153,6 +153,21 @@
         "command": "claudeQueueRelay.closeEditor",
         "title": "Close Editor (once per keypress)",
         "category": "Claude Queue Relay"
+      },
+      {
+        "command": "claudeQueueRelay.reopenClosed",
+        "title": "Reopen Closed Claude Tab",
+        "category": "Claude Queue Relay"
+      },
+      {
+        "command": "claudeQueueRelay.restoreTabs",
+        "title": "Restore Claude Tabs from Last Time",
+        "category": "Claude Queue Relay"
+      },
+      {
+        "command": "claudeQueueRelay.restoreTabsDryRun",
+        "title": "Restore Claude Tabs from Last Time (dry run, opens nothing)",
+        "category": "Claude Queue Relay"
       }
     ],
     "viewsContainers": {
@@ -294,6 +309,12 @@
         "key": "cmd+w",
         "mac": "cmd+w",
         "when": "claudeQueueRelay.closeGuard && editorIsOpen"
+      },
+      {
+        "command": "claudeQueueRelay.reopenClosed",
+        "key": "cmd+shift+t",
+        "mac": "cmd+shift+t",
+        "when": "claudeQueueRelay.reopenReady && !config.claudeCode.enableReopenClosedSessionShortcut || claudeQueueRelay.reopenReady && !claude-vscode.lastClosedWasSession"
       }
     ]
   },

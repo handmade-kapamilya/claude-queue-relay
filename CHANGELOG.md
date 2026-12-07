@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.1 (2026-12-07): park a whole group
+
+- **Drag a group's header onto Parked** (the header or the open shelf) and the whole group moves
+  there with its name, color and tabs. Drag its header back onto the main list to unpark it as one
+  piece. Tabs can be dropped onto a parked group to join it.
+- Deleting a parked group leaves its tabs parked, where the group was (on the main list, the tabs
+  also stay where the group was instead of dropping to the bottom).
+- Parked's count is now tabs, including the ones inside parked groups. ⌘⌥←/→ steps into parked
+  groups too.
+
 ## 1.3.0 (2026-12-06): Claude tabs behave like Chrome tabs
 
 - **Restore after a crash or restart.** The open Claude tabs are remembered per folder

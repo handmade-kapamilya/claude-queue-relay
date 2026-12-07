@@ -18,8 +18,8 @@ out into its own window, that answers "what needs me?" at a glance.
   rename it in place, the dot to pick one of 8 muted colors, the chevron to collapse it. The ✕ on
   a group's header ungroups its tabs (they stay open) without closing anything.
 - **Parked.** A fixed shelf pinned above the relay lanes, not a tab group — click it to slide it
-  open, drag any row onto it (open or closed) to park that tab, drag a parked row back into the
-  list to unpark it. Sidebar and a popped-out board share the same groups/order/Parked state, so
+  open, drag any row onto it (open or closed) to park that tab, or drag a whole group's header onto it
+  to park the group with all its tabs; drag a parked row or group back into the list to unpark it. Sidebar and a popped-out board share the same groups/order/Parked state, so
   popping the board out never starts you over. Placements also survive a crashed extension host
   or a window reload: the layout is saved to `~/.claude-queue-relay/layout.json`, and a tab that
   is briefly missing from the tab list keeps its Parked/group/order slot for 3 days.

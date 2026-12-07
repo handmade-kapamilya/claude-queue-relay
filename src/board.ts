@@ -393,8 +393,9 @@ body.panel .footer { background: var(--vscode-editor-background); }
 .parktitle { flex: 1; font-size: 11px; font-weight: 700; color: #b79d70; text-transform: uppercase; letter-spacing: .05em; }
 .parkcount { flex: none; font-size: 10.5px; color: var(--vscode-descriptionForeground); }
 .parkdrawer { max-height: 0; opacity: 0; overflow: hidden; margin: 0 1px; border-radius: 0 0 7px 7px; transition: max-height .26s ease, opacity .2s ease; }
-.parkdrawer.open { max-height: 240px; opacity: 1; overflow: auto; border: 1px solid rgba(183,157,112,.4); border-top: 0; background: var(--vscode-sideBar-background); padding: 2px 0; }
+.parkdrawer.open { max-height: 360px; opacity: 1; overflow: auto; border: 1px solid rgba(183,157,112,.4); border-top: 0; background: var(--vscode-sideBar-background); padding: 2px 0; }
 body.panel .parkdrawer.open { background: var(--vscode-editor-background); }
+.parkdrawer .gsection { margin: 3px 4px 3px 3px; }
 .parkempty { padding: 6px 8px; font-size: 11px; font-style: italic; color: var(--vscode-descriptionForeground); }
 /* Recently closed: Chrome's history foldout, at the end of the list, quiet until opened. */
 .closedwrap { margin: 10px 0 4px; }
@@ -761,16 +762,19 @@ function iconButton(markup, title, on, onclick) {
   return b;
 }
 // Parked: a fixed shelf pinned above the relay lanes, not one of the drag-anywhere tab-group
-// folders — a single click slides it open, and any row (not a group) can be dragged onto the
-// header or into the open shelf to park it; dragging a parked row onto the main list unparks it.
+// folders — a single click slides it open, and any row or whole group can be dragged onto the
+// header or into the open shelf to park it. A parked group keeps its name, color and tabs and
+// comes back out as one piece: drag its header onto the main list to unpark it.
 function parkedSection(s) {
   const byKey = new Map(s.rows.map(function (r) { return [r.key, r]; }));
-  const keys = state.parked.filter(function (k) { return byKey.has(k); });
+  const keys = state.parked.filter(function (k) { return k.indexOf('grp:') === 0 ? !!groupFor(k) : byKey.has(k); });
+  let tabs = 0;
+  keys.forEach(function (k) { tabs += k.indexOf('grp:') === 0 ? groupRows(k.slice(4), byKey, true).length : 1; });
   const wrap = el('div', 'parkwrap');
   const head = el('div', 'parkhead');
   head.appendChild(el('span', 'parkchev', state.parkedOpen ? '\\u25BE' : '\\u25B8'));
   head.appendChild(el('span', 'parktitle', 'Parked'));
-  head.appendChild(el('span', 'parkcount', String(keys.length)));
+  head.appendChild(el('span', 'parkcount', String(tabs)));
   head.onclick = function () { state.parkedOpen = !state.parkedOpen; vscode.setState(state); render(current); };
   head.ondragover = function (e) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; head.classList.add('dragover'); };
   head.ondragleave = function () { head.classList.remove('dragover'); };
@@ -787,12 +791,11 @@ function parkedSection(s) {
     const srcKey = e.dataTransfer.getData('text/plain');
     if (srcKey) parkRow(srcKey);
   };
-  if (!keys.length) box.appendChild(el('div', 'parkempty', 'drag a tab here to park it'));
+  if (!keys.length) box.appendChild(el('div', 'parkempty', 'drag a tab or a group here to park it'));
   keys.forEach(function (k) {
-    const r = byKey.get(k);
-    if (!r) return;
-    const rw = row(r);
-    makeDraggable(rw, r.key, dropOnParkedRow);
+    if (k.indexOf('grp:') === 0) { box.appendChild(groupSection(groupFor(k), byKey, true)); return; }
+    const rw = row(byKey.get(k));
+    makeDraggable(rw, k);
     box.appendChild(rw);
   });
   wrap.appendChild(box);
@@ -955,11 +958,16 @@ function syncLayout(rows) {
     state.groupMembers[g.id] = (state.groupMembers[g.id] || []).filter(keep);
   });
   Object.keys(state.groupOf).forEach(function (k) { if (!keep(k)) delete state.groupOf[k]; });
-  state.parked = state.parked.filter(keep);
-  const parkedSet = new Set(state.parked);
+  // A group lives in exactly one place, the main list or the Parked shelf, for as long as it
+  // exists; it never expires like a missing tab does.
   const groupIds = new Set(state.groups.map(function (g) { return 'grp:' + g.id; }));
+  state.parked = state.parked.filter(function (k) { return k.indexOf('grp:') === 0 ? groupIds.has(k) : keep(k); });
+  const parkedSet = new Set(state.parked);
   state.topOrder = state.topOrder.filter(function (id) {
-    return id.indexOf('grp:') === 0 ? groupIds.has(id) : keep(id) && !state.groupOf[id] && !parkedSet.has(id);
+    return id.indexOf('grp:') === 0 ? groupIds.has(id) && !parkedSet.has(id) : keep(id) && !state.groupOf[id] && !parkedSet.has(id);
+  });
+  groupIds.forEach(function (id) {
+    if (!parkedSet.has(id) && state.topOrder.indexOf(id) < 0) state.topOrder.push(id);
   });
   Object.keys(state.seen).forEach(function (k) {
     if (!keep(k)) { delete state.seen[k]; delete state.labels[k]; }
@@ -992,32 +1000,30 @@ function removeFromEverywhere(key) {
     delete state.groupOf[key];
   }
 }
+// Parks a tab or a whole group ('grp:<id>'). A parked group keeps its members, name and color.
 function parkRow(key) {
-  if (key.indexOf('grp:') === 0) return;
   removeFromEverywhere(key);
   state.parked.push(key);
   state.parkedOpen = true;
   vscode.setState(state); pushLayout(); render(current);
 }
-function dropOnParkedRow(srcKey, targetKey) {
-  if (srcKey.indexOf('grp:') === 0) return;
-  removeFromEverywhere(srcKey);
-  let idx = state.parked.indexOf(targetKey); if (idx < 0) idx = state.parked.length;
-  state.parked.splice(idx, 0, srcKey);
-  vscode.setState(state); pushLayout(); render(current);
-}
+// Drops srcKey just above targetKey, in whichever list targetKey sits in: a group's tabs, the
+// main list or the Parked shelf. Groups never nest: one dropped on a grouped tab lands beside
+// that tab's group instead.
 function dropOnRow(srcKey, targetKey) {
   const isGroupSrc = srcKey.indexOf('grp:') === 0;
-  const targetGroup = state.groupOf[targetKey];
-  if (isGroupSrc && targetGroup) return; // groups can't nest inside a group
+  let targetGroup = state.groupOf[targetKey];
+  if (isGroupSrc && targetGroup) { targetKey = 'grp:' + targetGroup; targetGroup = undefined; }
+  if (srcKey === targetKey) return;
+  const toParked = state.parked.indexOf(targetKey) >= 0;
   removeFromEverywhere(srcKey);
-  if (targetGroup && !isGroupSrc) {
+  if (targetGroup) {
     const arr = state.groupMembers[targetGroup] = state.groupMembers[targetGroup] || [];
     let idx = arr.indexOf(targetKey); if (idx < 0) idx = arr.length;
     arr.splice(idx, 0, srcKey);
     state.groupOf[srcKey] = targetGroup;
   } else {
-    const arr = state.topOrder;
+    const arr = toParked ? state.parked : state.topOrder;
     let idx = arr.indexOf(targetKey); if (idx < 0) idx = arr.length;
     arr.splice(idx, 0, srcKey);
   }
@@ -1097,13 +1103,17 @@ function groupHeader(g, memberCount) {
   head.appendChild(name);
   head.appendChild(el('span', 'gcount', String(memberCount)));
   const del = el('span', 'gdel', '\\u2715');
-  del.title = 'Delete this group (tabs stay open, just ungrouped)';
+  del.title = 'Delete this group (tabs stay open, just ungrouped, right where the group was)';
   del.onclick = function (e) {
     e.stopPropagation();
-    (state.groupMembers[g.id] || []).slice().forEach(function (k) { delete state.groupOf[k]; state.topOrder.push(k); });
+    const key = 'grp:' + g.id;
+    const members = (state.groupMembers[g.id] || []).slice();
+    members.forEach(function (k) { delete state.groupOf[k]; });
+    const list = state.parked.indexOf(key) >= 0 ? state.parked : state.topOrder;
+    const at = list.indexOf(key);
+    list.splice.apply(list, [at < 0 ? list.length : at, at < 0 ? 0 : 1].concat(members));
     state.groups = state.groups.filter(function (x) { return x.id !== g.id; });
     delete state.groupMembers[g.id];
-    state.topOrder = state.topOrder.filter(function (x) { return x !== 'grp:' + g.id; });
     vscode.setState(state); pushLayout(); render(current);
   };
   head.appendChild(del);
@@ -1156,18 +1166,47 @@ function displayOrder(ids, byKey) {
 function flatOrder() {
   const byKey = new Map(current.rows.map(function (r) { return [r.key, r]; }));
   const out = [];
-  displayOrder(state.topOrder || [], byKey).forEach(function (id) {
-    if (id.indexOf('grp:') === 0) {
-      const gid = id.slice(4);
-      if (state.collapsed[gid]) return;
-      const members = sortByTier((state.groupMembers[gid] || []).map(function (k) { return byKey.get(k); }).filter(Boolean));
-      members.forEach(function (r) { out.push(r.key); });
-    } else if (byKey.has(id)) {
-      out.push(id);
-    }
-  });
-  (state.parked || []).forEach(function (k) { if (byKey.has(k)) out.push(k); });
+  function walk(ids, parked) {
+    ids.forEach(function (id) {
+      if (id.indexOf('grp:') === 0) {
+        if (!state.collapsed[id.slice(4)]) groupRows(id.slice(4), byKey, parked).forEach(function (r) { out.push(r.key); });
+      } else if (byKey.has(id)) {
+        out.push(id);
+      }
+    });
+  }
+  walk(displayOrder(state.topOrder || [], byKey), false);
+  walk(state.parked || [], true);
   return out;
+}
+// The group object for a 'grp:<id>' key, if that group still exists.
+function groupFor(key) {
+  return state.groups.find(function (g) { return 'grp:' + g.id === key; });
+}
+// A group's tabs in the order they're drawn: tier-sorted on the main list, as dragged on the
+// Parked shelf (which never auto-sorts).
+function groupRows(gid, byKey, parked) {
+  const rows = (state.groupMembers[gid] || []).map(function (k) { return byKey.get(k); }).filter(Boolean);
+  return parked ? rows : sortByTier(rows);
+}
+function groupSection(g, byKey, parked) {
+  const members = groupRows(g.id, byKey, parked);
+  const section = el('div', 'gsection');
+  section.style.setProperty('--gc', g.color);
+  section.appendChild(groupHeader(g, members.length));
+  if (!state.collapsed[g.id]) {
+    members.forEach(function (r) {
+      const rw = row(r);
+      makeDraggable(rw, r.key);
+      section.appendChild(rw);
+    });
+  }
+  return section;
+}
+// True for a tab on the Parked shelf, on its own or inside a parked group.
+function isParked(key) {
+  const gid = state.groupOf[key];
+  return state.parked.indexOf(gid ? 'grp:' + gid : key) >= 0;
 }
 function navigate(dir) {
   const order = flatOrder();
@@ -1180,7 +1219,7 @@ function navigate(dir) {
   const key = order[idx];
   const r = byKey.get(key);
   if (!r) return;
-  if (state.parked.indexOf(key) >= 0 && !state.parkedOpen) { state.parkedOpen = true; vscode.setState(state); render(current); }
+  if (isParked(key) && !state.parkedOpen) { state.parkedOpen = true; vscode.setState(state); render(current); }
   send(r.sessionId ? { type: 'goToSession', id: r.sessionId, label: r.tabLabel || r.label } : { type: 'goToTab', label: r.tabLabel || r.label });
 }
 function render(s) {
@@ -1192,22 +1231,8 @@ function render(s) {
   const byKey = new Map(s.rows.map(function (r) { return [r.key, r]; }));
   displayOrder(state.topOrder, byKey).forEach(function (id) {
     if (id.indexOf('grp:') === 0) {
-      const gid = id.slice(4);
-      const g = state.groups.find(function (x) { return x.id === gid; });
-      if (!g) return;
-      const memberKeys = state.groupMembers[gid] || [];
-      const members = sortByTier(memberKeys.map(function (k) { return byKey.get(k); }).filter(Boolean));
-      const section = el('div', 'gsection');
-      section.style.setProperty('--gc', g.color);
-      section.appendChild(groupHeader(g, members.length));
-      if (!state.collapsed[gid]) {
-        members.forEach(function (r) {
-          const rw = row(r);
-          makeDraggable(rw, r.key);
-          section.appendChild(rw);
-        });
-      }
-      frag.appendChild(section);
+      const g = groupFor(id);
+      if (g) frag.appendChild(groupSection(g, byKey, false));
     } else {
       const r = byKey.get(id);
       if (!r) return;

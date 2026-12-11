@@ -97,6 +97,20 @@ anything), then stop. The person returns to THIS chat once they've handled it an
 tells you to continue; you resume and, once actually done, follow the normal Step 3
 below. This is the one case where a landed result is not something to "Receive."
 
+**Sign-in walls: say where.** When a sign-in page, a 2FA/OTP prompt or an expired session stops
+you (as `NEEDS_YOU_IN_COWORK`, or as `BLOCKED` when the task says to), add these lines right under
+`STATUS:` and leave that Chrome tab open on the wall:
+
+```
+NEED:      login | 2fa | decision
+SITE:      <the site>
+LOGIN_URL: <the exact URL of the tab where the person signs in or types the code>
+```
+
+The VS Code board glows that lane, brings that tab forward in one click, and once the person is
+through it types "Signed in. Carry on with the task from where you stopped." here (or sends a
+BLOCKED task again). Reload the page if it still shows the wall, then continue.
+
 ## Step 1 — Receiving a handover
 Read `relay/inbound.md` (or take a pasted brief). The inbound contract:
 

@@ -11,10 +11,11 @@ import * as tabs from './tabs';
 import { SoundKind, claim, cleanupClaims, macNotify, playSound } from './notify';
 import { Age, Board, BoardMessage, ClosedRow, LaneRow, ProblemRow, Row, Snapshot } from './board';
 import { Lane, LaneStage, LaneTask, RelayWatcher, fileAgeMs, isConsumed, laneIsResult, laneLook, laneTaskLabel, noTabExpected, taskNameIn, wedgedInbox } from './relay';
-import { coworkSessionFor, openCowork } from './cowork';
+import { coworkLastActivity, coworkSessionFor, openCowork } from './cowork';
 import { bringToFront, frontmostApp, waitForFront } from './frontmost';
 import { fuzzyPickKey } from './fuzzy';
 import { findWriter } from './writers';
+import { ChromeTab, Stop, StopLog, chromeTabUrl, chromeTabs, focusChromeTab, hostOf, idleSeconds, isLoginUrl, needsSignIn, openInChrome, pickTab, readStop, screenLocked } from './gate';
 import { headline } from './footer';
 import { Usage, currentUsage, resetsIn } from './usage';
 import { BASE_DIR, EVENTS_DIR, hooksInstalled, installHooks } from './hooks';
@@ -67,6 +68,23 @@ const HEAL_RETRY_MS = 5 * 60_000;
 // The hk-ops tab ledger's CLI: `find --json <his words>` searches every tab he has had, open or closed.
 const HK_TABS = path.join(os.homedir(), '.local', 'bin', 'hk-tabs');
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+// Auto-start: a task that has sat READY or queued this long with Cowork idle gets started. Cowork has to
+// come forward for a second to take the words, so it only happens when Alex has paused in VS Code
+// (no key or mouse for PAUSE_S) or stepped away (AWAY_S), never while he is typing or in another app.
+const AUTO_SETTLE_MS = 30_000;
+const AUTO_RETRY_MS = 4 * 60_000;
+const AUTO_TRIES = 3;
+const AUTO_FRESH_MS = 3 * 86_400_000;
+const PAUSE_S = 12;
+const AWAY_S = 300;
+// Cowork finishing a task runs drain.sh again by itself; give its own loop this long before nudging it.
+const COWORK_BUSY_MS = 90_000;
+// Receive types "check relay N"; if that tab starts no turn within this long, the result comes back.
+const RECEIVE_CONFIRM_MS = 20_000;
+const TAKE_TTL_MS = 10 * 60_000;
+// Watching the Chrome tab Alex signs in on: how often, and for how long.
+const SIGNIN_POLL_MS = 3000;
+const SIGNIN_WATCH_MS = 20 * 60_000;
 
 const expandHome = (p: string) => p.replace(/^~(?=$|\/)/, HOME);
 const short = (id: string) => id.slice(0, 8);
@@ -84,6 +102,7 @@ const settings = {
   get pinnedRow() { return setting('pinnedRow', true); },
   get relayLanes() { return setting<string[]>('relayLanes', []).map(expandHome); },
   get extraRoots() { return setting<string[]>('extraRoots', []).map(expandHome); },
+  get autoStart() { return setting('autoStart', true); },
 };
 
 interface Announcement {
@@ -134,7 +153,7 @@ interface Brief {
 }
 
 // The next move, as a button in the read-out; `kind` is what the board sends back.
-type BriefKind = 'clear' | 'receive' | 'start' | 'retry' | 'cowork' | 'attach' | 'open';
+type BriefKind = 'clear' | 'receive' | 'start' | 'retry' | 'cowork' | 'attach' | 'open' | 'signin' | 'signedIn';
 interface BriefAction {
   label: string;
   kind: BriefKind;
@@ -322,6 +341,24 @@ class TabQueue implements vscode.Disposable {
   // Results a tab has read, filed away when that tab's turn ends: session id → the lane results it took.
   private readonly collected = new Map<string, Array<{ n: number; taskId: string }>>();
   private readonly clearing = new Set<string>();
+  // Every stop a relay task makes for Alex, logged so the system learns what blocks Cowork (src/gate.ts).
+  private readonly stops = new StopLog((what) => this.log.info(`learning: ${what}`));
+  // A result handed to its tab (Receive, or the tab read it) is gone from the board at once; its files are
+  // filed away when that tab's turn ends. lane → task id.
+  private readonly handed = new Map<number, string>();
+  // Receive typed "check relay N" into this session: the turn that prompt starts is the one that takes it.
+  private readonly awaitingTake = new Map<string, { n: number; taskId: string; at: number }>();
+  // A gate Alex already handled (signed in, or said carry on): lane → the result's mtime then. Cowork
+  // rewriting the result (a new gate, or the finish) ends it.
+  private readonly resumed = new Map<number, number>();
+  // Auto-start per task: failed tries, and done once a start was typed (it is never typed twice).
+  // `mine` = this window holds the cross-window claim on it; `elsewhere` = another window does.
+  private readonly starts = new Map<string, { tries: number; last: number; done?: boolean; mine?: boolean; elsewhere?: boolean }>();
+  private readonly signingIn = new Set<number>();
+  private readonly kickedAt = new Map<number, number>();
+  private readonly watching = new Map<number, NodeJS.Timeout>();
+  private autoTimer?: NodeJS.Timeout;
+  private autoBusy = false;
   private muted = false;
   private usage?: Usage;
   private accessible = true;
@@ -384,6 +421,7 @@ class TabQueue implements vscode.Disposable {
         this.wakeForLane(lane.n);
       }),
       this.relay.onDidChange(() => {
+        this.laneChanged();
         this.render();
         this.scheduleSync();
         this.sweepConsumed();
@@ -402,6 +440,8 @@ class TabQueue implements vscode.Disposable {
     );
     // A result consumed while this window was reloading or crashed has no change event left to wake the sweep.
     this.sweepConsumed();
+    this.laneChanged();
+    this.autoTimer = setInterval(() => void this.autoStart(), 15_000);
   }
 
   dispose(): void {
@@ -412,6 +452,8 @@ class TabQueue implements vscode.Disposable {
     clearTimeout(this.saveTimer);
     clearInterval(this.idleTimer);
     clearInterval(this.snoozeTimer);
+    clearInterval(this.autoTimer);
+    for (const t of this.watching.values()) clearInterval(t);
     for (const d of this.disposables) d.dispose();
   }
 
@@ -477,6 +519,13 @@ class TabQueue implements vscode.Disposable {
   }
 
   private promptSubmitted(session: Session, eventAt: number): void {
+    const wait = this.awaitingTake.get(session.id);
+    if (wait && Date.now() - wait.at > TAKE_TTL_MS) this.awaitingTake.delete(session.id);
+    else if (wait && eventAt >= wait.at - 2000) {
+      this.awaitingTake.delete(session.id);
+      this.holdUntilStop(session, wait.n, wait.taskId);
+      if (this.lane(wait.n)?.result?.taskId === wait.taskId) this.stops.ended(wait.n, 'received in its tab');
+    }
     this.bindActiveTab(session, eventAt);
     if (session.tabLabel) void this.unpin(session.tabLabel);
     this.unsnooze(session, 'you prompted it');
@@ -537,7 +586,13 @@ class TabQueue implements vscode.Disposable {
     if (action === 'release') {
       const lane = this.lane(n);
       const result = lane?.result;
-      if (!session.lanes.includes(n) && !(lane && this.ownsResult(session, lane))) return;
+      const owner = !!lane && this.ownsResult(session, lane);
+      // A tab that only also sent to this lane does not take another tab's result; it may when no tab
+      // here owns it.
+      if (!owner && !(session.lanes.includes(n) && lane && !this.tabFor(result, n))) {
+        if (session.lanes.includes(n)) this.log.info(`${short(session.id)} read lane ${n}'s result, which belongs to another tab; left it`);
+        return;
+      }
       // A read that names a receipt only takes that receipt; an older one in the outbox isn't the lane's result.
       if (touch.taskId && result && touch.taskId !== result.taskId) return;
       session.lanes = session.lanes.filter((l) => l !== n);
@@ -548,7 +603,10 @@ class TabQueue implements vscode.Disposable {
       // actual result to take (lane mid-flight, already empty) only marks seen, so this never
       // cancels something still running.
       this.relay.markSeen(n);
-      if (lane && result?.taskId && laneIsResult(lane)) this.holdUntilStop(session, n, result.taskId);
+      if (lane && result?.taskId && laneIsResult(lane)) {
+        this.holdUntilStop(session, n, result.taskId);
+        this.handOff(lane, 'taken by its tab');
+      }
       if (session.tabLabel) void this.unpin(session.tabLabel);
       this.scheduleSync();
       return;
@@ -820,6 +878,21 @@ class TabQueue implements vscode.Disposable {
     const returnTo = task?.returnTo;
     const tab = this.tabFor(task, lane.n);
     this.log.info(`relay lane ${lane.n} ${lane.stage}: ${name}${returnTo ? ` return-to "${returnTo}"` : ''}${tab ? ' (tab found)' : ''}`);
+    // A sign-in wall (live gate or BLOCKED): the fix is the sign-in page itself, one click away.
+    const stop = readStop(lane);
+    if (stop && needsSignIn(stop)) {
+      this.announce({
+        key: `relay-${lane.n}-${Math.round(lane.outbound.mtime)}`,
+        headline: `${keycap(lane.n)} Relay lane ${lane.n}: sign in to ${stop.site ?? 'a site'}`,
+        detail: `${name}: ${stop.todo}`,
+        sound: 'waiting',
+        gate: true,
+        toast: true,
+        action: 'Sign in',
+        run: () => this.openSignIn(lane.n),
+      });
+      return void this.render();
+    }
     // A live gate never routes to a VS Code tab — the fix is Alex going to Cowork itself,
     // not "Receive"-ing a result that doesn't exist yet.
     if (lane.stage === 'needs_you_live') {
@@ -1235,6 +1308,8 @@ class TabQueue implements vscode.Disposable {
         return void this.closeRow(m.id, m.label);
       case 'reopenClosed':
         return void this.reopenClosedId(m.id);
+      case 'laneOpened':
+        return void this.laneOpened(m.n);
     }
   }
 
@@ -1560,15 +1635,27 @@ class TabQueue implements vscode.Disposable {
   async receive(n: number): Promise<void> {
     const lane = this.lane(n);
     if (!lane) return;
+    // Read before any wait: the lane can change while the tab comes forward.
+    const taskId = lane.result?.taskId;
     const returnTo = lane.result?.returnTo;
     const tab = this.tabFor(lane.result, n);
     if (!tab) return void vscode.window.showWarningMessage(`No open tab here for lane ${n}'s result${returnTo ? ` («${returnTo}»)` : ''}.`);
     if (!vscode.window.state.focused) return void vscode.window.showWarningMessage('Click into VS Code first, then press Receive again.');
+    const session = this.sessionOnTab(tab);
+    // Set before typing: the prompt it starts can land before the keystrokes call returns.
+    if (session && taskId) this.awaitingTake.set(session.id, { n, taskId, at: Date.now() });
     await tabs.activate(tab);
     if (vscode.window.activeTextEditor?.selection.isEmpty !== false) await tabs.focusClaudeInput();
     await new Promise((r) => setTimeout(r, 350));
     const typed = await typeIntoFocused(`check relay ${n}`);
     this.relay.markSeen(n);
+    const now = this.lane(n);
+    if (!typed && session) this.awaitingTake.delete(session.id);
+    if (typed && session && taskId && now?.result?.taskId === taskId) {
+      // Gone from the board at once; back again if that tab never starts a turn (the typing missed).
+      this.handOff(now, 'received in its tab', false);
+      setTimeout(() => this.confirmTaken(session.id, n, taskId, tab.label), RECEIVE_CONFIRM_MS);
+    }
     void this.unpin(tab.label);
     this.log.info(`receive lane ${n} → "${tab.label}": ${typed ? 'typed' : 'could not type (Accessibility?)'}`);
     if (!typed) void vscode.window.showWarningMessage(`Couldn't type into the tab (allow VS Code under System Settings → Privacy → Accessibility). Type "check relay ${n}" there.`);
@@ -1589,21 +1676,40 @@ class TabQueue implements vscode.Disposable {
     this.render();
   }
 
-  private async kickCowork(n: number): Promise<void> {
-    if (!this.coworkFor(n)) return void vscode.window.showWarningMessage(`No Cowork session named HK-RELAY-${n}; open one and run ./relay/drain.sh.`);
-    // Cowork has to be frontmost for a moment to take the keystrokes (the app raises itself on its own
-    // deep link, and System Events types into whatever is frontmost). So take the keyboard, type, and
-    // give it straight back to whatever you were in, instead of leaving you in Claude.
+  // Types into the lane's Cowork chat: "run ./relay/drain.sh" by default, or what `say` says. Cowork has to
+  // be frontmost for a moment to take the keystrokes (the app raises itself on its own deep link, and
+  // System Events types into whatever is frontmost), so it takes the keyboard, types, and gives it
+  // straight back to whatever you were in. `quiet` = started by itself, so trouble goes to the log.
+  // `guard` (auto-start) is asked again with Cowork in front, right before typing: any reason it gives
+  // stops the typing and hands the keyboard straight back.
+  private async kickCowork(n: number, opts: { say?: string; quiet?: boolean; guard?: () => Promise<string | undefined> } = {}): Promise<boolean> {
+    const say = opts.say ?? 'run ./relay/drain.sh';
+    const warn = (msg: string) => (opts.quiet ? this.log.warn(msg) : void vscode.window.showWarningMessage(msg));
+    if (!this.coworkFor(n)) {
+      warn(`No Cowork session named HK-RELAY-${n}; open one and run ./relay/drain.sh.`);
+      return false;
+    }
     const before = await frontmostApp();
     const opened = Date.now();
     openCowork(n);
     const front = await waitForFront('Claude', opened, 1500, 5000);
-    if (front !== 'Claude') return void vscode.window.showWarningMessage(`Cowork didn't come to the front (${front}); tell it to run ./relay/drain.sh.`);
-    const typed = await typeIntoFocused('run ./relay/drain.sh');
+    if (front !== 'Claude') {
+      warn(`Cowork didn't come to the front (${front}); tell lane ${n}: "${say}".`);
+      return false;
+    }
+    const stop = opts.guard && (await opts.guard());
+    if (stop) {
+      const back = before && before !== 'Claude' ? await bringToFront(before) : undefined;
+      this.log.info(`kick lane ${n}: stopped before typing (${stop}); focus ${back ? `handed back to ${before}` : 'left as it was'}`);
+      return false;
+    }
+    const typed = await typeIntoFocused(say);
     await new Promise((r) => setTimeout(r, 250));
     const returned = before && before !== 'Claude' ? await bringToFront(before) : undefined;
-    this.log.info(`kicked Cowork lane ${n}: ${typed ? 'typed drain' : 'could not type'}; focus ${returned === undefined ? 'was already Claude' : returned ? `handed back to ${before}` : `could not go back to ${before}`}`);
-    if (!typed) void vscode.window.showWarningMessage(`Couldn't type into Cowork (Accessibility?). Tell lane ${n} to run ./relay/drain.sh.`);
+    this.log.info(`kicked Cowork lane ${n} ("${say.slice(0, 40)}"): ${typed ? 'typed' : 'could not type'}; focus ${returned === undefined ? 'was already Claude' : returned ? `handed back to ${before}` : `could not go back to ${before}`}`);
+    if (!typed) warn(`Couldn't type into Cowork (Accessibility?). Tell lane ${n}: "${say}".`);
+    if (typed) this.kickedAt.set(n, Date.now());
+    return typed;
   }
 
   private coworkFor(n: number): string | undefined {
@@ -1706,13 +1812,14 @@ class TabQueue implements vscode.Disposable {
         }
       }
       const result = lane.result;
-      if (result && laneIsResult(lane) && !lane.seen) {
+      if (result && laneIsResult(lane) && !lane.seen && !this.handedOff(lane)) {
         if (lane.stage === 'blocked') {
+          const signIn: Fix[] = needsSignIn(this.stopOf(lane)) ? [{ label: 'Sign in', run: () => this.openSignIn(lane.n) }] : [];
           out.push({
             lane: lane.n,
             code: 'blocked',
             text: `${name(result)} is BLOCKED: ${this.blockReason(lane)}`,
-            fixes: [{ label: 'Open Cowork', run: () => this.openCowork(lane.n) }, { label: 'Receive', run: () => this.receive(lane.n) }, dismiss(result)],
+            fixes: [...signIn, { label: 'Open Cowork', run: () => this.openCowork(lane.n) }, { label: 'Receive', run: () => this.receive(lane.n) }, dismiss(result)],
           });
         } else if (!noTabExpected(result) && !this.tabFor(result, lane.n, true)) {
           out.push({
@@ -1732,7 +1839,7 @@ class TabQueue implements vscode.Disposable {
           fixes: [{ label: 'Clear it', run: () => this.clearLane(lane.n) }, { label: 'Send it again', run: () => this.retry(lane.n) }],
         });
       }
-      if (result && laneIsResult(lane) && lane.seen && fileAgeMs(lane.outbound.path) > 30 * 60_000) {
+      if (result && laneIsResult(lane) && lane.seen && fileAgeMs(lane.outbound.path) > (this.handedOff(lane) ? 2 * 3_600_000 : 30 * 60_000)) {
         out.push({
           lane: lane.n,
           code: 'lingering',
@@ -1755,6 +1862,252 @@ class TabQueue implements vscode.Disposable {
     return out;
   }
 
+  // ---- Results handed off, gates handled, and the stop each lane sits on --------------------------------
+
+  // `endStop` false = not proven yet (Receive typed, the tab has not started its turn): the stop log waits.
+  private handOff(lane: Lane, how: string, endStop = true): void {
+    const taskId = lane.result?.taskId;
+    if (!taskId || !laneIsResult(lane)) return;
+    if (endStop) this.stops.ended(lane.n, how);
+    this.handed.set(lane.n, taskId);
+    this.render();
+    void this.autoStart();
+  }
+
+  // Receive typed into a tab that never started a turn: the keystrokes went somewhere else. Show it again.
+  private confirmTaken(sessionId: string, n: number, taskId: string, label: string): void {
+    const wait = this.awaitingTake.get(sessionId);
+    if (!wait || wait.taskId !== taskId) return;
+    // A tab mid-turn holds typed prompts until its turn ends: keep waiting while it works.
+    if (this.registry.sessions.get(sessionId)?.state === 'running' && Date.now() - wait.at < TAKE_TTL_MS) {
+      setTimeout(() => this.confirmTaken(sessionId, n, taskId, label), RECEIVE_CONFIRM_MS);
+      return;
+    }
+    this.awaitingTake.delete(sessionId);
+    if (this.handed.get(n) !== taskId) return;
+    this.handed.delete(n);
+    this.log.warn(`receive lane ${n}: «${label}» started no turn; the result is back on the board`);
+    void vscode.window.showWarningMessage(`Lane ${n}'s result didn't reach «${label}» (no turn started there). Press Receive again, or type "check relay ${n}" in that tab.`);
+    this.render();
+  }
+
+  private handedOff(lane: Lane): boolean {
+    return laneIsResult(lane) && !!lane.result?.taskId && this.handed.get(lane.n) === lane.result.taskId;
+  }
+
+  // Handled here (the map) or in another window (the shared stop log says it was closed after Cowork wrote it).
+  private isResumed(lane: Lane): boolean {
+    return lane.stage === 'needs_you_live' && (this.resumed.get(lane.n) === Math.round(lane.outbound.mtime) || this.stops.handled(lane));
+  }
+
+  // What the board shows: a handed-off result and a handled gate are already behind Alex.
+  private shownStage(lane: Lane): LaneStage {
+    if (this.isResumed(lane)) return 'running';
+    if (this.handedOff(lane)) return lane.queue.length ? 'queued' : 'empty';
+    return lane.stage;
+  }
+
+  private stopOf(lane: Lane): Stop | undefined {
+    if (this.isResumed(lane) || this.handedOff(lane)) return undefined;
+    return readStop(lane);
+  }
+
+  private laneChanged(): void {
+    for (const lane of this.relay.lanes) {
+      try {
+        if (this.handed.has(lane.n) && lane.result?.taskId !== this.handed.get(lane.n)) this.handed.delete(lane.n);
+        if (this.resumed.has(lane.n) && this.resumed.get(lane.n) !== Math.round(lane.outbound.mtime)) this.resumed.delete(lane.n);
+        // The log follows the stop on disk, not what the board hides: a gate being carried on stays open
+        // until it is proven handled (ended) or Cowork writes something new.
+        this.stops.observe(lane, readStop(lane));
+      } catch (err) {
+        this.log.warn(`lane ${lane.n}: could not read its stop: ${err}`);
+      }
+    }
+    void this.autoStart();
+  }
+
+  // Alex opened a lane's tray. A sign-in wall opens its page in the same click.
+  private async laneOpened(n: number): Promise<void> {
+    const lane = this.lane(n);
+    if (lane && needsSignIn(this.stopOf(lane))) await this.openSignIn(n);
+  }
+
+  // Bring the Chrome tab Cowork stopped on to the front (or open the sign-in page in the HMK profile),
+  // then watch it: once it has left the sign-in pages, Cowork carries on without another click.
+  async openSignIn(n: number): Promise<void> {
+    const lane = this.lane(n);
+    const stop = lane && readStop(lane);
+    if (!lane || !stop || !needsSignIn(stop)) return this.openCowork(n);
+    let tab = pickTab(await chromeTabs(), stop.url, stop.host);
+    if (tab) {
+      const ok = await focusChromeTab(tab);
+      this.log.info(`sign-in lane ${n}: ${ok ? 'brought forward' : 'could not bring forward'} the Chrome tab on ${hostOf(tab.url)}`);
+    } else if (stop.url && openInChrome(stop.url)) {
+      this.log.info(`sign-in lane ${n}: no tab was on ${stop.host}, opened ${stop.url} in Chrome`);
+      await pause(2500);
+      tab = pickTab(await chromeTabs(), stop.url, stop.host);
+    } else if (stop.url) {
+      this.log.warn(`sign-in lane ${n}: ${stop.host} is not a site it opens pages on; opening Cowork instead`);
+      void vscode.window.showWarningMessage(`Lane ${n} wants a sign-in on ${stop.host}, which isn't a site I open by myself. Opening Cowork so you can see it.`);
+      return this.openCowork(n);
+    } else {
+      this.log.info(`sign-in lane ${n}: the stop names no page and no sign-in page is open; opening Cowork`);
+      void vscode.window.showWarningMessage(`Lane ${n} needs a sign-in but didn't say where; opening Cowork so you can see it.`);
+      return this.openCowork(n);
+    }
+    if (tab) this.watchSignIn(n, tab, lane);
+  }
+
+  private watchSignIn(n: number, tab: ChromeTab, lane: Lane): void {
+    clearInterval(this.watching.get(n));
+    this.watching.delete(n);
+    if (!isLoginUrl(tab.url)) return this.log.info(`sign-in lane ${n}: the tab is not on a sign-in page, so "I'm signed in" carries it on`);
+    const key = `${lane.outbound.fields.TASK_ID}|${Math.round(lane.outbound.mtime)}`;
+    const startedAt = Date.now();
+    let clean = 0;
+    let busy = false;
+    const timer = setInterval(async () => {
+      if (busy) return;
+      const now = this.lane(n);
+      const stillThere = now && `${now.outbound.fields.TASK_ID}|${Math.round(now.outbound.mtime)}` === key && !this.isResumed(now);
+      if (!stillThere || Date.now() - startedAt > SIGNIN_WATCH_MS) return this.unwatch(n);
+      busy = true;
+      const url = await chromeTabUrl(tab.tabId);
+      busy = false;
+      if (!url) return this.unwatch(n);
+      clean = isLoginUrl(url) ? 0 : clean + 1;
+      if (clean < 2) return;
+      this.unwatch(n);
+      this.log.info(`sign-in lane ${n}: the tab left the sign-in pages (${hostOf(url)})`);
+      void this.signedIn(n, 'signed in', key);
+    }, SIGNIN_POLL_MS);
+    this.watching.set(n, timer);
+  }
+
+  private unwatch(n: number): void {
+    clearInterval(this.watching.get(n));
+    this.watching.delete(n);
+  }
+
+  // Alex is through the wall: a live gate gets "carry on" in its Cowork chat, a BLOCKED task is sent again.
+  // `key` (from the watcher) = only if the lane still sits on that same result. Runs once at a time per
+  // lane, and the stop is logged as handled only once Cowork really got the word.
+  async signedIn(n: number, how: string, key?: string): Promise<void> {
+    if (this.signingIn.has(n)) return;
+    const lane = this.lane(n);
+    if (!lane) return;
+    if (key && key !== `${lane.outbound.fields.TASK_ID}|${Math.round(lane.outbound.mtime)}`) return void this.log.info(`sign-in lane ${n}: the lane moved on; nothing to carry on`);
+    if (this.isResumed(lane)) return;
+    this.unwatch(n);
+    this.signingIn.add(n);
+    try {
+      const stop = readStop(lane);
+      let ok = false;
+      if (lane.stage === 'needs_you_live') {
+        this.resumed.set(n, Math.round(lane.outbound.mtime));
+        this.render();
+        ok = await this.kickCowork(n, { say: 'Signed in. Carry on with the task from where you stopped.' });
+        if (ok) this.stops.ended(n, `${how}, carried on`);
+        else this.resumed.delete(n);
+      } else if (lane.stage === 'blocked') {
+        const taskId = lane.outbound.fields.TASK_ID;
+        if (lane.inbound.fields.TASK_ID !== taskId) {
+          void vscode.window.showWarningMessage(`Lane ${n}'s inbox holds a different task now, so the stopped one can't be sent again from here. Send it again from its tab.`);
+          return;
+        }
+        // Logged before the inbox flips, or the lane change would log it as a plain re-run.
+        this.stops.ended(n, `${how}, sent again`);
+        ok = await this.retry(n, taskId);
+      } else {
+        return;
+      }
+      if (!ok) return;
+      if (stop) this.stops.learnPage(stop);
+      vscode.window.setStatusBarMessage(`Lane ${n}: signed in${stop?.site ? ` to ${stop.site}` : ''}, Cowork is carrying on`, 6000);
+    } finally {
+      this.signingIn.delete(n);
+      this.render();
+    }
+  }
+
+  // ---- Auto-start ------------------------------------------------------------------------------------
+
+  // The task this lane would run next, if Cowork is idle and nothing needs Alex first. `promise` = for the
+  // board's "starts by itself" line: the same rules without the timing ones (settling, recent kick).
+  private startable(lane: Lane, promise = false): { key: string; name: string } | undefined {
+    if (lane.stage === 'running' || lane.current?.status === 'RUNNING' || this.startBlocked(lane) || wedgedInbox(lane)) return undefined;
+    // A result still owed to its tab goes first: the next task starts once it is received. Only a finished
+    // result nobody waits on (RETURN-TO none) is not owed.
+    const unowed = lane.stage === 'complete' && noTabExpected(lane.result);
+    if (laneIsResult(lane) && lane.result && !this.handedOff(lane) && !isConsumed(lane.outbound) && !unowed) return undefined;
+    const task = lane.current?.status === 'READY' ? lane.current : lane.queue[0];
+    if (!task) return undefined;
+    const key = `${lane.n}:${task.taskId ?? path.basename(task.file)}`;
+    const rec = this.starts.get(key);
+    if (rec?.done || (rec?.tries ?? 0) >= AUTO_TRIES) return undefined;
+    const waited = fileAgeMs(task.file);
+    if (waited > AUTO_FRESH_MS || !this.coworkFor(lane.n)) return undefined;
+    if (!promise && (rec?.elsewhere || waited < AUTO_SETTLE_MS || Date.now() - (this.kickedAt.get(lane.n) ?? 0) < AUTO_RETRY_MS || Date.now() - (rec?.last ?? 0) < AUTO_RETRY_MS)) return undefined;
+    return { key, name: laneTaskLabel(task) };
+  }
+
+  // Never while Alex is typing, in another app, or locked out: VS Code in front and no input for PAUSE_S,
+  // or away AWAY_S. Gives how long he has been idle, for the check right before typing.
+  private async safeMoment(): Promise<{ idle: number; at: number } | undefined> {
+    if (this.dancing) return undefined;
+    const at = Date.now();
+    const [idle, locked] = await Promise.all([idleSeconds(), screenLocked()]);
+    if (locked || idle < PAUSE_S) return undefined;
+    if (idle < AWAY_S && (await frontmostApp()) !== 'Code') return undefined;
+    return { idle, at };
+  }
+
+  private async autoStart(): Promise<void> {
+    if (!settings.autoStart || this.autoBusy) return;
+    const due = this.relay.lanes.flatMap((lane) => {
+      const job = this.startable(lane);
+      return job ? [{ lane, job }] : [];
+    });
+    if (!due.length) return;
+    this.autoBusy = true;
+    try {
+      for (const { lane, job } of due) {
+        // Cowork that was active a moment ago is mid-task or running its own loop: leave it be.
+        const active = coworkLastActivity(lane.n);
+        if (active && Date.now() - active < COWORK_BUSY_MS) continue;
+        const moment = await this.safeMoment();
+        if (!moment) return;
+        const rec = this.starts.get(job.key) ?? { tries: 0, last: 0 };
+        // Every VS Code window runs this; the first to claim the task is the only one that ever types it.
+        if (!rec.mine && !claim(`autostart-${job.key}`)) {
+          this.starts.set(job.key, { ...rec, elsewhere: true });
+          continue;
+        }
+        this.log.info(`auto-start lane ${lane.n}: «${job.name}» (try ${rec.tries + 1})`);
+        // Right before typing, with Cowork in front: still locked out of nothing, no key or mouse touched
+        // since the pause was measured, and the lane still wants this same task.
+        let held = false;
+        const guard = async (): Promise<string | undefined> => {
+          const since = (Date.now() - moment.at) / 1000;
+          const [idle, locked] = await Promise.all([idleSeconds(), screenLocked()]);
+          const now = this.lane(lane.n);
+          const why = locked ? 'the screen is locked' : idle < moment.idle + since - 0.3 ? 'you touched the keyboard or mouse' : !now || this.startable(now)?.key !== job.key ? 'the lane changed' : undefined;
+          held = !!why;
+          return why;
+        };
+        const ok = await this.kickCowork(lane.n, { quiet: true, guard });
+        // Held back for Alex (or a lane that moved) is not a failed try: it waits for the next pause.
+        this.starts.set(job.key, { tries: ok || held ? rec.tries : rec.tries + 1, last: Date.now(), done: ok, mine: true });
+        if (ok) vscode.window.setStatusBarMessage(`Lane ${lane.n}: started «${job.name}» in Cowork`, 6000);
+        else if (!held && rec.tries + 1 >= AUTO_TRIES) void vscode.window.showWarningMessage(`Lane ${lane.n}: couldn't start «${job.name}» by itself. Press Start ▶ in the lane.`);
+        await pause(1500);
+      }
+    } finally {
+      this.autoBusy = false;
+    }
+  }
+
   // Where this lane stands and what the next move is, in the words Alex would use,
   // with the buttons that do it. Every state ends in something Alex can press.
   private laneBrief(lane: Lane): Brief {
@@ -1766,38 +2119,42 @@ class TabQueue implements vscode.Disposable {
     };
     const cowork: BriefAction = { label: 'Open Cowork ↗', kind: 'cowork' };
     const clear: BriefAction = { label: 'Clear it', kind: 'clear' };
+    const stop = this.stopOf(lane);
+    const st = this.shownStage(lane);
+    if (stop && needsSignIn(stop)) {
+      const site = stop.site ?? 'the site';
+      return {
+        state: `${name(lane.result)} needs you to sign in to ${site}`,
+        detail: this.resultDetail(lane),
+        next: stop.todo,
+        actions: [{ label: `Open ${site} sign-in ↗`, kind: 'signin', primary: true }, { label: "I'm signed in, carry on ▶", kind: 'signedIn' }, cowork, clear],
+      };
+    }
     // A live gate is not a finished result — Cowork is mid-task, paused on Alex's own
     // hands (a password/2FA/OTP, or a decision only he can make on the spot). Nothing
     // to Receive yet, so the only real move is going to Cowork itself and handling it
     // there; Clear stays available only as an escape hatch if Alex wants to abandon it.
-    if (lane.stage === 'needs_you_live' && lane.result) {
+    if (lane.stage === 'needs_you_live' && lane.result && !this.isResumed(lane)) {
       return {
         state: `${name(lane.result)} needs you, live, in Cowork`,
         detail: this.resultDetail(lane),
-        next: 'Open Cowork and handle it there directly — a password, a 2FA/OTP code, or a money/approval click. Nothing is finished, so there is nothing to Receive yet. Once you are done, tell Cowork to continue in its own chat; this updates the moment it actually finishes.',
+        next: `${stop?.todo ?? 'Open Cowork and handle it there directly.'} Nothing is finished, so there is nothing to Receive yet; this updates the moment it actually finishes.`,
         actions: [{ ...cowork, primary: true }, clear],
       };
     }
-    if (laneIsResult(lane) && lane.result) {
+    // A result already handed to its tab is not shown at all: the tab files it away when its turn ends.
+    if (laneIsResult(lane) && lane.result && !this.handedOff(lane)) {
       const tab = this.tabFor(lane.result, lane.n);
       const word = LANDING_WORDS[lane.stage] ?? lane.stage;
       const stuckOn = lane.stage === 'blocked' || lane.stage === 'abandoned';
       const detail = this.resultDetail(lane);
-      // Seen only means Alex looked. The files still hold the lane until the job is cleared.
-      if (lane.seen) {
-        return {
-          state: `${name(lane.result)} ${word}`,
-          detail,
-          next: `You already took this one, but the job still holds lane ${lane.n}. Clear it to file the result in the archive and free the lane${lane.queue.length ? ', then ▶ starts the next task' : ''}.`,
-          actions: [{ ...clear, primary: true }, ...(stuckOn ? [{ label: 'Send it again', kind: 'retry' as const }] : []), cowork],
-        };
-      }
+      const what = stop && lane.stage === 'blocked' ? `${stop.todo} ` : '';
       return {
         state: `${name(lane.result)} ${word}`,
         detail,
         next: tab
-          ? `Press Receive to hand it to «${tab.label}»; it types "check relay ${lane.n}" there. Clear it when you are done with it.`
-          : 'No tab here is waiting for this. Attach one, or read the result and clear the job.',
+          ? `${what}Press Receive to hand it to «${tab.label}»; it types "check relay ${lane.n}" there and the lane clears itself once that tab has it.`
+          : `${what}No tab here is waiting for this. Attach one, or read the result and clear the job.`,
         actions: tab
           ? [{ label: 'Receive ⤓', kind: 'receive', primary: true }, clear, ...(stuckOn ? [cowork] : [])]
           : [{ label: 'Attach to tab…', kind: 'attach', primary: true }, { label: 'Open result', kind: 'open' }, clear],
@@ -1812,7 +2169,7 @@ class TabQueue implements vscode.Disposable {
         actions: [{ ...clear, primary: true }, { label: 'Send it again', kind: 'retry' }, cowork],
       };
     }
-    if (lane.stage === 'running') {
+    if (st === 'running') {
       const quiet = Date.now() - Math.max(lane.inbound.mtime, lane.outbound.mtime);
       const stuck = quiet > STUCK_MS;
       return {
@@ -1824,22 +2181,23 @@ class TabQueue implements vscode.Disposable {
         actions: stuck ? [{ label: 'Send it again', kind: 'retry', primary: true }, cowork, clear] : [cowork],
       };
     }
-    if (lane.stage === 'ready') {
+    const auto = settings.autoStart && this.startable(lane, true) ? ' It starts by itself at your next pause in VS Code (Cowork comes forward for a second, then hands you back), or press Start now.' : '';
+    if (st === 'ready') {
       const live = !!this.coworkFor(lane.n);
       return {
         state: `${name(lane.current)} is written but not started`,
         detail: `Waiting since ${since(lane.inbound.mtime)}.${behind}`,
         next: live
-          ? 'Press Start and Cowork runs it, or open Cowork and say "run ./relay/drain.sh".'
+          ? auto.trim() || 'Press Start and Cowork runs it, or open Cowork and say "run ./relay/drain.sh".'
           : `No Cowork session named HK-RELAY-${lane.n} is open, so nothing will run it. Open Claude first.`,
         actions: live ? [{ label: 'Start ▶', kind: 'start', primary: true }, cowork, clear] : [{ label: 'Open Claude ↗', kind: 'cowork', primary: true }, clear],
       };
     }
-    if (lane.stage === 'queued') {
+    if (st === 'queued') {
       return {
         state: `${lane.queue.length} task${lane.queue.length === 1 ? '' : 's'} waiting, nothing in flight`,
         detail: `Oldest first: ${name(lane.queue[0])}.`,
-        next: 'Press Start and Cowork picks up the oldest one, or ▶ the one you want.',
+        next: auto.trim() || 'Press Start and Cowork picks up the oldest one, or ▶ the one you want.',
         actions: [{ label: 'Start ▶', kind: 'start', primary: true }, cowork],
       };
     }
@@ -1882,13 +2240,17 @@ class TabQueue implements vscode.Disposable {
       case 'start':
         return first ? this.play(n, first.file) : undefined;
       case 'retry':
-        return this.retry(n);
+        return void (await this.retry(n));
       case 'cowork':
         return this.openCowork(n);
       case 'attach':
         return lane.result ? this.attach(n, lane.result.file) : undefined;
       case 'open':
         return this.openLaneFile(n);
+      case 'signin':
+        return this.openSignIn(n);
+      case 'signedIn':
+        return this.signedIn(n, 'you said you were signed in');
     }
   }
 
@@ -1899,6 +2261,7 @@ class TabQueue implements vscode.Disposable {
     const job = lane.result ?? lane.current;
     const taskId = job?.taskId ?? wedgedInbox(lane)?.taskId ?? lane.inbound.fields.TASK_ID;
     if (!taskId || taskId === 'none') return void vscode.window.setStatusBarMessage(`Lane ${n} has nothing to clear`, 2500);
+    this.stops.ended(n, 'you cleared it');
     this.clearJob(lane, taskId, job ? laneTaskLabel(job) : (wedgedInbox(lane)?.name ?? taskId));
   }
 
@@ -1913,15 +2276,25 @@ class TabQueue implements vscode.Disposable {
   }
 
   // Put a task back in front of Cowork: flip the inbox copy to READY and kick the lane.
-  async retry(n: number): Promise<void> {
+  // Puts the lane's inbox task back in front of Cowork. `expect` = only if the inbox still holds that task.
+  // True once it is READY again (if the kick then fails, auto-start or Start ▶ picks it up).
+  async retry(n: number, expect?: string): Promise<boolean> {
     const lane = this.lane(n);
-    if (!lane) return;
+    if (!lane) return false;
     const inbox = lane.inbound;
-    if (!inbox.exists || !inbox.fields.TASK_ID || inbox.fields.TASK_ID === 'none') return void vscode.window.showWarningMessage(`Lane ${n}'s inbox is empty; there is nothing to send again.`);
+    if (!inbox.exists || !inbox.fields.TASK_ID || inbox.fields.TASK_ID === 'none') {
+      void vscode.window.showWarningMessage(`Lane ${n}'s inbox is empty; there is nothing to send again.`);
+      return false;
+    }
+    if (expect && inbox.fields.TASK_ID !== expect) {
+      void vscode.window.showWarningMessage(`Lane ${n}'s inbox holds a different task now, so the stopped one can't be sent again from here. Send it again from its tab.`);
+      return false;
+    }
     this.relay.setStatus(lane, inbox.path, 'READY');
     this.log.info(`lane ${n}: sent "${inbox.fields.TASK_NAME ?? inbox.fields.TASK_ID}" again as READY`);
     await this.kickCowork(n);
     this.render();
+    return true;
   }
 
   private forgetSender(taskId: string, n: number): void {
@@ -2288,22 +2661,29 @@ class TabQueue implements vscode.Disposable {
   }
 
   private startBlocked(lane: Lane): string | undefined {
-    if (laneIsResult(lane) && !lane.seen) return `Receive lane ${lane.n}'s result first`;
+    if (lane.stage === 'needs_you_live' && !this.isResumed(lane)) return `Cowork is waiting on you in lane ${lane.n}`;
+    if (laneIsResult(lane) && !lane.seen && !this.handedOff(lane)) return `Receive lane ${lane.n}'s result first`;
     if (lane.current?.status === 'RUNNING') return `Cowork is still running "${laneTaskLabel(lane.current)}"`;
     return undefined;
   }
 
   private laneRow(lane: Lane, problems: Problem[]): LaneRow {
-    const inFlight = lane.stage === 'running' || lane.stage === 'ready';
+    const st = this.shownStage(lane);
+    const inFlight = st === 'running' || st === 'ready';
     const a = inFlight ? age(lane.inbound.mtime, 'lane') : undefined;
-    const tasks = [lane.result, lane.current, ...lane.queue].filter((t): t is LaneTask => !!t);
+    const hidden = this.handedOff(lane) || this.isResumed(lane);
+    const tasks = [hidden ? undefined : lane.result, lane.current, ...lane.queue].filter((t): t is LaneTask => !!t);
+    const stop = this.stopOf(lane);
+    const said = this.isResumed(lane) ? 'carrying on after you signed in' : this.handedOff(lane) ? `handed to its tab${lane.queue.length ? ` · ${lane.queue.length} queued` : ''}` : laneLook(lane).description;
     return {
       n: lane.n,
-      stage: lane.stage,
-      text: laneLook(lane).description + (a ? ` · ${a.text}` : ''),
+      stage: st,
+      alert: stop && needsSignIn(stop) ? 'signin' : stop && lane.stage === 'needs_you_live' ? 'live' : undefined,
+      site: stop?.site,
+      text: (stop && needsSignIn(stop) ? `sign in to ${stop.site ?? 'a site'} · ` : '') + said + (a ? ` · ${a.text}` : ''),
       age: a,
       seen: lane.seen,
-      landed: laneIsResult(lane),
+      landed: laneIsResult(lane) && !this.handedOff(lane),
       canStart: !this.startBlocked(lane),
       startBlocked: this.startBlocked(lane),
       problems: problems.filter((p) => p.lane === lane.n).length,
@@ -2324,7 +2704,10 @@ class TabQueue implements vscode.Disposable {
     }
     for (const lane of this.relay.lanes) {
       const text = laneLook(lane).description;
-      if (lane.stage === 'needs_you_live') steps.push({ rank: RANK.liveGate, since: lane.landedAt ?? 0, label: `Relay lane ${lane.n} needs you in Cowork`, text, run: () => this.openCowork(lane.n) });
+      const stop = this.stopOf(lane);
+      if (this.handedOff(lane) || this.isResumed(lane)) continue;
+      if (stop && needsSignIn(stop)) steps.push({ rank: RANK.liveGate, since: lane.landedAt ?? 0, label: `Relay lane ${lane.n}: sign in to ${stop.site ?? 'a site'}`, text: stop.todo, run: () => this.openSignIn(lane.n) });
+      else if (lane.stage === 'needs_you_live') steps.push({ rank: RANK.liveGate, since: lane.landedAt ?? 0, label: `Relay lane ${lane.n} needs you in Cowork`, text, run: () => this.openCowork(lane.n) });
       else if (lane.stage === 'blocked') steps.push({ rank: RANK.blocked, since: lane.landedAt ?? 0, label: `Relay lane ${lane.n} BLOCKED`, text, run: () => this.collect(lane) });
       else if (laneIsResult(lane) && !lane.seen) steps.push({ rank: RANK.landed, since: lane.landedAt ?? 0, label: `Relay lane ${lane.n} landed`, text, run: () => this.collect(lane) });
     }

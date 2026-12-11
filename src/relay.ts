@@ -43,6 +43,8 @@ export interface Lane {
   landedAt?: number;
   seen: boolean;
   lastLandedKey?: string;
+  // The old result's mtime while its task runs again: until Cowork writes a new result, that one is stale.
+  rerunOf?: number;
 }
 
 export interface Look {
@@ -125,7 +127,7 @@ function readQueue(relayDir: string): LaneTask[] {
   return names.map((n, i) => toTask('queued', readLaneFile(path.join(q, n)), i + 1));
 }
 
-function compute(lane: Lane): void {
+export function compute(lane: Lane): void {
   const inb = lane.inbound;
   const out = lane.outbound;
   const inStatus = statusWord(inb);
@@ -134,7 +136,20 @@ function compute(lane: Lane): void {
   lane.result = outStage ? toTask('result', out) : undefined;
   lane.current = inActive ? toTask('current', inb) : undefined;
   const newerTask = inActive && inb.fields.TASK_ID !== out.fields.TASK_ID;
-  if (inActive && (newerTask || !outStage)) lane.stage = inStatus === 'RUNNING' ? 'running' : 'ready';
+  // "Send it again" flips the same task's inbox back to READY after its BLOCKED result: the inbox is
+  // newer than the result, so the task is in flight again. A live gate is the other way round (Cowork
+  // leaves the inbox RUNNING and writes the gate after it), so it still reads as a gate.
+  const rerun = inActive && !newerTask && !!outStage && outStage !== 'needs_you_live' && inb.mtime > out.mtime;
+  if (rerun) lane.rerunOf = out.mtime;
+  else if (lane.rerunOf !== undefined && (out.mtime !== lane.rerunOf || inb.fields.TASK_ID !== out.fields.TASK_ID || isConsumed(out))) lane.rerunOf = undefined;
+  // Cowork often flips the inbox to its final word a moment before it writes the new result: in that gap
+  // the old result is not news, so the task still reads as running (no second ping for the old BLOCKED).
+  const wrapping = !inActive && lane.rerunOf !== undefined && out.mtime === lane.rerunOf;
+  if (inActive && (newerTask || !outStage || rerun)) lane.stage = inStatus === 'RUNNING' ? 'running' : 'ready';
+  else if (wrapping) {
+    lane.stage = 'running';
+    lane.current = toTask('current', inb);
+  }
   else if (outStage) lane.stage = outStage;
   else if (lane.queue.length) lane.stage = 'queued';
   else lane.stage = 'empty';

@@ -35,6 +35,10 @@ export interface TaskRow {
 export interface LaneRow {
   n: number;
   stage: string;
+  // Needs Alex's hands now: 'signin' = a sign-in wall (clicking the lane opens the page too), 'live' = a
+  // question in Cowork. Shown as a glowing caution sign on the lane.
+  alert?: 'signin' | 'live';
+  site?: string;
   text: string;
   age?: Age;
   seen: boolean;
@@ -109,7 +113,8 @@ export type BoardMessage =
   | { type: 'play'; n: number; file: string }
   | { type: 'dismiss'; n: number; file: string }
   | { type: 'fix'; lane: number; code: string; fix: string }
-  | { type: 'brief'; n: number; kind: 'clear' | 'receive' | 'start' | 'retry' | 'cowork' | 'attach' | 'open' }
+  | { type: 'brief'; n: number; kind: 'clear' | 'receive' | 'start' | 'retry' | 'cowork' | 'attach' | 'open' | 'signin' | 'signedIn' }
+  | { type: 'laneOpened'; n: number }
   | { type: 'snooze'; id: string }
   | { type: 'unsnooze'; id: string }
   | { type: 'goToReturn'; returnTo: string; n: number; taskId?: string }
@@ -308,6 +313,18 @@ body { margin: 0; padding: 8px 10px 132px; font: var(--vscode-font-size) var(--v
   0%, 100% { box-shadow: inset 0 0 0 1px rgba(183,157,112,.4), inset 0 0 6px rgba(183,157,112,.12); }
   50% { box-shadow: inset 0 0 0 1px rgba(183,157,112,.95), inset 0 0 12px rgba(183,157,112,.42); }
 }
+.seg.alert { animation: alertglow 1.8s ease-in-out infinite; }
+.seg.alert.open { animation: none; }
+.seg .caution { display: inline-grid; place-items: center; animation: cautionpulse 1.8s ease-in-out infinite; }
+.seg.open .caution { animation: none; filter: none; }
+@keyframes cautionpulse {
+  0%, 100% { opacity: .35; filter: drop-shadow(0 0 0 rgba(242,184,75,0)); }
+  50% { opacity: 1; filter: drop-shadow(0 0 3px rgba(242,184,75,.95)) drop-shadow(0 0 7px rgba(242,184,75,.6)); }
+}
+@keyframes alertglow {
+  0%, 100% { box-shadow: inset 0 0 0 1px rgba(242,184,75,.25), inset 0 0 4px rgba(242,184,75,.08); }
+  50% { box-shadow: inset 0 0 0 1px rgba(242,184,75,.9), inset 0 0 14px rgba(242,184,75,.35); }
+}
 .badge { position: absolute; top: 2px; right: 3px; min-width: 13px; height: 13px; padding: 0 3px; border-radius: 7px; background: #b79d70; color: #1b1b1b; font-size: 9px; font-weight: 700; display: grid; place-items: center; }
 .keys { padding: 6px 8px; }
 .keys .kr { display: flex; align-items: center; gap: 10px; padding: 3px 0; font-size: 12px; }
@@ -494,6 +511,10 @@ function doneIcon() {
 function cautionIcon() {
   return svg('<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="var(--vscode-charts-yellow)" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"><path d="M8 2.3 14.4 13.3A1 1 0 0 1 13.5 14.8H2.5A1 1 0 0 1 1.6 13.3L8 2.3Z"/><path d="M8 6.6v3.1"/><circle cx="8" cy="11.6" r=".9" fill="var(--vscode-charts-yellow)" stroke="none"/></svg>');
 }
+// The lane's "needs your hands" sign: the same triangle, filled amber so it reads at a glance while it glows.
+function alertIcon() {
+  return svg('<svg viewBox="0 0 16 16" width="15" height="15"><path d="M8 1.6 14.8 13.4A1.1 1.1 0 0 1 13.8 15H2.2A1.1 1.1 0 0 1 1.2 13.4L8 1.6Z" fill="#f2b84b" stroke="#f2b84b" stroke-width="1" stroke-linejoin="round"/><path d="M8 6.2v3.6" stroke="#1b1b1b" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="12" r="1" fill="#1b1b1b"/></svg>');
+}
 // Idle = an outline ring only, same muted tone as the bottom toolbar icons (currentColor over
 // var(--vscode-descriptionForeground)) — transparent inside, never competing for attention.
 function idleIcon() {
@@ -574,14 +595,23 @@ function stageMark(l) {
 function laneBar(s) {
   const bar = el('div', 'lanes');
   s.lanes.forEach(function (l) {
-    const seg = el('div', 'seg' + (state.openLane === l.n ? ' open' : l.problems ? ' warn' : ''));
+    const seg = el('div', 'seg' + (state.openLane === l.n ? ' open' : l.alert ? ' alert' : l.problems ? ' warn' : ''));
     seg.appendChild(el('span', null, String(l.n)));
-    const mark = stageMark(l);
-    if (mark) seg.appendChild(mark);
-    seg.title = 'Lane ' + l.n + ' \\u00b7 ' + l.text + (l.problems ? ' \\u00b7 ' + l.problems + ' to check' : '');
+    if (l.alert) {
+      const c = el('span', 'caution');
+      c.appendChild(alertIcon());
+      seg.appendChild(c);
+    } else {
+      const mark = stageMark(l);
+      if (mark) seg.appendChild(mark);
+    }
+    seg.title = l.alert === 'signin'
+      ? 'Lane ' + l.n + ' needs you to sign in' + (l.site ? ' to ' + l.site : '') + '. Click: opens the tray and the sign-in page in Chrome.'
+      : 'Lane ' + l.n + ' \\u00b7 ' + l.text + (l.problems ? ' \\u00b7 ' + l.problems + ' to check' : '');
     seg.onclick = function () {
       if (state.openLane === l.n && !state.showKeys && !state.showDoctor) return closeDrawer();
       state.openLane = l.n; state.showKeys = false; state.showDoctor = false; vscode.setState(state); render(current);
+      if (l.alert === 'signin') send({ type: 'laneOpened', n: l.n });
     };
     bar.appendChild(seg);
   });
@@ -671,7 +701,7 @@ function briefBlock(l) {
     acts.forEach(function (a) {
       const btn = el('span', 'cw' + (a.primary ? ' primary' : ''), a.label);
       btn.title = a.kind === 'clear' ? 'File this job in the lane archive and empty the lane' : a.label;
-      btn.onclick = function () { send({ type: 'brief', n: l.n, kind: a.kind }); };
+      btn.onclick = function () { send({ type: 'brief', n: l.n, kind: a.kind }); if (a.kind === 'receive') closeDrawer(); };
       row.appendChild(btn);
     });
     box.appendChild(row);
@@ -692,7 +722,7 @@ function drawer(s) {
   if (l.landed) {
     const rc = el('span', 'cw primary', '\\u2913');
     rc.title = 'Hand this result to the tab that sent it (types "check relay ' + l.n + '" there)';
-    rc.onclick = function () { send({ type: 'receive', n: l.n }); };
+    rc.onclick = function () { send({ type: 'receive', n: l.n }); closeDrawer(); };
     head.appendChild(rc);
   }
   const cw = el('span', 'cw', '\\u2197');
@@ -746,6 +776,7 @@ const SHORTCUTS = [
   ['\\uD83D\\uDCA4', 'Hover a row: snooze it for 30m, 2h, or until a lane lands'],
   ['\\u2303Tab', 'VS Code tab switcher (works with the tab bar hidden)'],
   ['1 2 3', 'Click a lane number to slide its queue up'],
+  ['\\u26A0', 'A glowing lane needs your hands. A sign-in one opens its page in Chrome in the same click, and carries on once you are in'],
   ['\\u21C4', 'Even out the lanes (moves queued tasks, never the one in flight)'],
   ['\\u2661', 'Check-up: orphaned, stale, stuck or blocked tasks, each with a fix'],
   ['\\u2715', 'Hover a tab row: the gold \\u2715 closes that tab (\\u2318\\u21E7T reopens)'],

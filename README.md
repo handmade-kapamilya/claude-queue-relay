@@ -36,6 +36,11 @@ out into its own window, that answers "what needs me?" at a glance.
   ⚠️ = blocked, re-synced as the queue moves. Lanes show READY → RUNNING → COMPLETE | PARTIAL | BLOCKED (BLOCKED = caution, and it
   moves into "Waiting on you"), expand to Result / Now / Queued items, and clicking a lane
   opens its Cowork session.
+- **Sign-in walls glow; lanes start themselves.** A lane whose task stopped on a sign-in page or a
+  2FA code shows a glowing caution sign; one click opens the tray and brings that Chrome tab to the
+  front, and once you are signed in Cowork carries on by itself. A READY or queued task starts
+  without pressing Start at your next pause in VS Code (`claudeQueueRelay.autoStart`). Receive
+  hides the result at once and files it when the tab's turn ends.
 - **Usage meters.** A 5-hour line meter plus 7-day and per-model rings (used part solid gold,
   unused part dotted) with reset countdowns, from the same call `/usage` makes; credits on hover.
 - **Closed is gone, and comes back like Chrome.** ⌘W a Claude tab and its row leaves the board at

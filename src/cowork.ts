@@ -55,3 +55,18 @@ export function openCowork(n: number): boolean {
   execFile('open', id ? [`claude://claude.ai/cowork/${id}`] : ['-a', 'Claude'], () => {});
   return !!id;
 }
+
+// When the lane's Cowork session last did anything (ms), so a nudge never lands mid-task.
+export function coworkLastActivity(n: number): number | undefined {
+  const wanted = new RegExp(`HK-RELAY-${n}(?!\\d)`);
+  let last: number | undefined;
+  for (const file of sessionFiles()) {
+    try {
+      const s = JSON.parse(fs.readFileSync(file, 'utf8')) as CoworkSession;
+      if (!s.isArchived && wanted.test(s.title ?? '') && (s.lastActivityAt ?? 0) > (last ?? 0)) last = s.lastActivityAt;
+    } catch {
+      // half-written; skip
+    }
+  }
+  return last;
+}

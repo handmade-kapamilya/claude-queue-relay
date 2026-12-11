@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.4.0 (2026-12-11): sign-in walls glow, lanes start themselves, received results go away
+
+- **A lane that needs you to sign in glows.** When Cowork stops on a sign-in page, a 2FA code or an
+  expired session (live gate or BLOCKED), the lane number gets an amber caution sign that fades in
+  and out. **One click opens the tray and brings the very Chrome tab Cowork stopped on to the front**
+  (or opens the site's sign-in page in Chrome when that tab is gone). The tray also has
+  "Open <site> sign-in" and "I'm signed in, carry on".
+- **It carries on by itself once you are in.** The tab is watched; when it has left the sign-in
+  pages, Cowork gets "Signed in. Carry on with the task from where you stopped." (live gate) or the
+  BLOCKED task is sent again. A question Cowork asks live glows too, without opening anything.
+- **Lanes start themselves.** A READY or queued task with Cowork idle starts without pressing Start,
+  once nothing is owed to a tab first. Cowork has to come forward for a second to take the words,
+  so this only happens when you have paused in VS Code for 12 seconds or stepped away 5 minutes,
+  never while you type, work in another app or the Mac is locked. Right before typing it checks
+  again: one key or mouse touch since the pause and it types nothing and hands the keyboard back.
+  It leaves Cowork alone for 90 seconds after its last activity (it may be mid-task or running its
+  own loop), types each task's start once, from one VS Code window only. Setting
+  `claudeQueueRelay.autoStart` (on by default).
+- **Receive means gone.** Pressing Receive (or the tab reading the result) hides the result at
+  once and closes the tray; the job is filed away when that tab's turn ends. No more "You already
+  took this one… Clear it". If the typed "check relay N" never starts a turn in that tab, the
+  result comes back with a note. Only the tab a result belongs to takes it by reading it.
+- Sign-in pages open only on known business sites (Amazon, Veeqo, Etsy, eBay, Google, Cloudflare,
+  Supabase, Wise, PayPal and the like), over https; any other address in Cowork's words is never
+  opened. A carry-on that could not reach Cowork leaves the glow on.
+- **Learning loop.** Every stop is logged to `~/.claude-queue-relay/stops.jsonl` (what stopped it,
+  which site, whether it needed you, how long it waited, how it ended), with a plain-words
+  scorecard in `~/.config/hk-ops/learning/relay-stops.json`. A sign-in that works teaches the
+  site's sign-in page (`login-pages.json`) for later stops that name none.
+- Lanes: Cowork now writes `NEED`, `SITE` and `LOGIN_URL` with a sign-in wall
+  (`relay-kit/CLAUDE.md.template`). "Send it again" on a BLOCKED task shows as running again
+  instead of still BLOCKED.
+- Tests: `node scripts/test-gate.cjs` (after `npm run compile`).
+
 ## 1.3.1 (2026-12-07): park a whole group
 
 - **Drag a group's header onto Parked** (the header or the open shelf) and the whole group moves
